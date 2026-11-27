@@ -1745,6 +1745,15 @@ pub enum ApiMisuse {
 
     /// Secret extraction attempted while send data was pending.
     KernelConnectionWithPendingSendData,
+
+    /// An invalid set of DNS name constraints was provided for a trust anchor.
+    ///
+    /// This is returned when adding a trust anchor with DNS name constraints
+    /// (see `RootCertStore::add_with_dns_name_constraints()`) and the provided
+    /// names are empty or malformed, or the trust anchor certificate already
+    /// carries its own `permittedSubtrees` name constraints that cannot be
+    /// combined with the provided ones.
+    InvalidNameConstraints,
 }
 
 impl fmt::Display for ApiMisuse {

@@ -17,6 +17,12 @@ use crate::verify::{HandshakeSignatureValid, SignatureVerificationInput, SignerP
 /// along with checking that the server certificate is valid for the subject name
 /// being used (see [`verify_server_name`]).
 ///
+/// Any name constraints carried by the trust anchors are enforced: this includes
+/// constraints from the anchor certificates themselves, and DNS name constraints
+/// configured with [`RootCertStore::add_with_dns_name_constraints()`]. When a chain
+/// can be built to more than one trust anchor, each candidate path is checked
+/// against the constraints of the anchor it terminates at.
+///
 /// `intermediates` contains all certificates other than `cert` that
 /// were sent as part of the server's `Certificate` message. It is in the
 /// same order that the server sent them and may be empty.

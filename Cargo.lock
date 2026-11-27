@@ -1898,6 +1898,7 @@ version = "0.1.0"
 dependencies = [
  "macro_rules_attribute",
  "num-bigint 0.5.1",
+ "rcgen",
  "rustls 0.24.0-dev.3",
  "rustls-aws-lc-rs",
  "rustls-pki-types",
