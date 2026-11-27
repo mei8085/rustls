@@ -8,24 +8,30 @@ use core::time::Duration;
 use std::fmt;
 use std::sync::Arc;
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier};
 use rustls::client::{
     ClientCredentialResolver, CredentialRequest, Resumption, TicketRequest, Tls12Resumption,
 };
 use rustls::crypto::kx::NamedGroup;
-use rustls::crypto::{CertificateIdentity, Identity, SelectedCredential, TicketProducer};
+use rustls::crypto::{
+    CertificateIdentity, Identity, SelectedCredential, SignatureScheme, SingleCredential,
+    TicketProducer, VerifiedIdentity,
+};
 use rustls::enums::{CertificateType, ProtocolVersion};
 use rustls::error::{ApiMisuse, Error, PeerMisbehaved};
 use rustls::pki_types::UnixTime;
 use rustls::server::{ServerSessionKey, Tls13Tickets};
 use rustls::time_provider::TimeProvider;
 use rustls::{
-    ClientConfig, ClientSide, Connection, HandshakeKind, ServerConfig, ServerSide, Tcp, VecInput,
+    ClientConfig, ClientSide, Connection, DistinguishedName, HandshakeKind, ServerConfig,
+    ServerSide, Tcp, VecInput,
 };
 use rustls_test::{
     ClientConfigExt, ClientStorage, ClientStorageOp, ErrorFromPeer, HandshakeBuffers, KeyType,
     MultiTest, ServerConfigExt, make_client_config, make_client_config_with_kx_groups, make_pair,
     make_pair_for_arc_configs, make_pair_for_configs, make_server_config,
-    make_server_config_with_kx_groups, transfer, webpki_server_verifier_builder,
+    make_server_config_with_kx_groups, make_server_config_with_mandatory_client_auth, transfer,
+    webpki_server_verifier_builder,
 };
 
 use super::provider;
@@ -1522,4 +1528,525 @@ impl TicketProducer for ZeroLifetimeTicketer {
     fn lifetime(&self) -> Duration {
         Duration::ZERO
     }
+}
+
+// ---------------------------------------------------------------------------
+// Security-domain partitioning of the shared client resumption store.
+//
+// A `ClientSessionKey` is `(config_hash, server_name)`: the same server name
+// in two configs with different server verification rules or client
+// credentials names a different slot in the store.  The tests below drive
+// real handshakes over a single shared store to prove that tickets and
+// sessions never cross those identity boundaries, while independent configs
+// that express the same security policy still share resumption.
+// ---------------------------------------------------------------------------
+
+/// A `ServerVerifier` that delegates everything to another verifier but is a
+/// distinct concrete type, so two configs using it occupy different security
+/// domains even when the inner verifiers would hash identically.  It also
+/// records how often the server's identity is (re)verified: a resumed
+/// handshake reuses the identity stored in the ticket and does not call here.
+#[derive(Debug)]
+struct DomainServerVerifier {
+    inner: Arc<dyn ServerVerifier>,
+    domain: u8,
+    identity_checks: Arc<AtomicUsize>,
+}
+
+impl DomainServerVerifier {
+    fn new(domain: u8, inner: Arc<dyn ServerVerifier>) -> (Arc<Self>, Arc<AtomicUsize>) {
+        let identity_checks = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                inner,
+                domain,
+                identity_checks: identity_checks.clone(),
+            }),
+            identity_checks,
+        )
+    }
+}
+
+impl ServerVerifier for DomainServerVerifier {
+    fn verify_identity<'a>(
+        &self,
+        identity: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
+        self.identity_checks
+            .fetch_add(1, Ordering::SeqCst);
+        self.inner.verify_identity(identity)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        input: &rustls::client::danger::SignatureVerificationInput<'_>,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls12_signature(input)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        input: &rustls::client::danger::SignatureVerificationInput<'_>,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls13_signature(input)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn request_ocsp_response(&self) -> bool {
+        self.inner.request_ocsp_response()
+    }
+
+    fn supported_certificate_types(&self) -> &'static [CertificateType] {
+        self.inner.supported_certificate_types()
+    }
+
+    fn root_hint_subjects(&self) -> Option<Arc<[DistinguishedName]>> {
+        self.inner.root_hint_subjects()
+    }
+
+    fn hash_config(&self, h: &mut dyn Hasher) {
+        // The domain tag is part of the security policy: two tags must never
+        // land in the same resumption domain.
+        h.write_u8(self.domain);
+        self.inner.hash_config(h);
+    }
+}
+
+/// Build a client config that verifies the server with `verifier`, offers no
+/// client cert, and shares the given resumption store.
+fn client_config_with_verifier(
+    provider: &rustls::crypto::CryptoProvider,
+    verifier: Arc<dyn ServerVerifier>,
+    storage: Arc<ClientStorage>,
+) -> Arc<ClientConfig> {
+    let mut config = ClientConfig::builder(provider.clone().into())
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth()
+        .unwrap();
+    config.resumption = Resumption::store(storage);
+    Arc::new(config)
+}
+
+/// Drives one handshake between `client_config` and a fresh server, returning
+/// the completed client connection.
+fn handshake_with(
+    client_config: &Arc<ClientConfig>,
+    server_config: &Arc<ServerConfig>,
+) -> Connection<ClientSide, Tcp> {
+    let (mut client, mut server, mut buf) = make_pair_for_arc_configs(client_config, server_config);
+    buf.handshake(&mut client, &mut server);
+    client
+}
+
+#[test]
+fn resumption_is_partitioned_by_server_verification_domain() {
+    for provider in [
+        provider::DEFAULT_TLS13_PROVIDER,
+        provider::DEFAULT_TLS12_PROVIDER,
+    ] {
+        let kt = KeyType::default();
+        let storage = Arc::new(ClientStorage::new());
+        let server_config = Arc::new(make_server_config(kt, &provider));
+
+        // Two configs pointed at the same server name, with distinct verifier
+        // types (and therefore distinct security domains) but otherwise
+        // equivalent verification policy.
+        let webpki = Arc::new(
+            webpki_server_verifier_builder(kt.client_root_store(), &provider)
+                .build()
+                .unwrap(),
+        );
+        let (verifier_a, checks_a) = DomainServerVerifier::new(1, webpki.clone());
+        let (verifier_b, checks_b) = DomainServerVerifier::new(2, webpki);
+        let client_a = client_config_with_verifier(&provider, verifier_a, storage.clone());
+        let client_b = client_config_with_verifier(&provider, verifier_b, storage.clone());
+
+        // Config A completes a full handshake and caches its session under A's
+        // security domain.
+        let client = handshake_with(&client_a, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert!(client.peer_identity().is_some());
+        assert_eq!(checks_a.load(Ordering::SeqCst), 1);
+        assert_eq!(checks_b.load(Ordering::SeqCst), 0);
+
+        // Config B must not see A's session: the identical server name is not
+        // proof of an identical verification policy.
+        let client = handshake_with(&client_b, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(checks_b.load(Ordering::SeqCst), 1);
+        // A's ticket must not have been consumed by B's lookup.
+        assert!(
+            !storage
+                .ops()
+                .iter()
+                .any(|op| matches!(op, ClientStorageOp::TakeTls13Ticket(_, true))),
+            "cross-domain resumption must not take a TLS1.3 ticket"
+        );
+
+        // A can still resume its own session: the partition kept A's ticket.
+        let client = handshake_with(&client_a, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+        // Resumption reuses the authenticated identity without re-verifying.
+        assert!(client.peer_identity().is_some());
+        assert_eq!(checks_a.load(Ordering::SeqCst), 1);
+
+        // And B can resume once its own full handshake has populated its slot.
+        let client = handshake_with(&client_b, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+        assert!(client.peer_identity().is_some());
+        assert_eq!(checks_b.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A `ClientCredentialResolver` wrapper that is its own concrete type and mixes
+/// a domain tag into `hash_config()`, so configs presenting different client
+/// identities occupy different security domains.
+#[derive(Debug)]
+struct DomainClientResolver {
+    inner: Arc<dyn ClientCredentialResolver>,
+    domain: u8,
+    resolve_calls: Arc<AtomicUsize>,
+}
+
+impl DomainClientResolver {
+    fn new(domain: u8, inner: Arc<dyn ClientCredentialResolver>) -> (Arc<Self>, Arc<AtomicUsize>) {
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                inner,
+                domain,
+                resolve_calls: resolve_calls.clone(),
+            }),
+            resolve_calls,
+        )
+    }
+}
+
+impl ClientCredentialResolver for DomainClientResolver {
+    fn resolve(&self, request: &CredentialRequest<'_>) -> Option<SelectedCredential> {
+        self.resolve_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.inner.resolve(request)
+    }
+
+    fn supported_certificate_types(&self) -> &'static [CertificateType] {
+        self.inner.supported_certificate_types()
+    }
+
+    fn hash_config(&self, h: &mut dyn Hasher) {
+        h.write_u8(self.domain);
+        self.inner.hash_config(h);
+    }
+}
+
+#[test]
+fn resumption_is_partitioned_by_client_credential_domain() {
+    for provider in [
+        provider::DEFAULT_TLS13_PROVIDER,
+        provider::DEFAULT_TLS12_PROVIDER,
+    ] {
+        let kt = KeyType::default();
+        let storage = Arc::new(ClientStorage::new());
+        // The server demands a client certificate, so the client credential
+        // resolver is part of the authenticated identity of the connection.
+        let server_config = Arc::new(make_server_config_with_mandatory_client_auth(kt, &provider));
+
+        let verifier = Arc::new(
+            webpki_server_verifier_builder(kt.client_root_store(), &provider)
+                .build()
+                .unwrap(),
+        );
+        let credentials = Arc::new(SingleCredential::from(
+            rustls::crypto::Credentials::from_der(kt.client_identity(), kt.client_key(), &provider)
+                .unwrap(),
+        ));
+        let (resolver_a, resolves_a) = DomainClientResolver::new(1, credentials.clone());
+        let (resolver_b, resolves_b) = DomainClientResolver::new(2, credentials);
+
+        let mut config_a = ClientConfig::builder(provider.clone().into())
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_client_credential_resolver(resolver_a)
+            .unwrap();
+        config_a.resumption = Resumption::store(storage.clone());
+        let client_a = Arc::new(config_a);
+
+        let mut config_b = ClientConfig::builder(provider.into())
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_credential_resolver(resolver_b)
+            .unwrap();
+        config_b.resumption = Resumption::store(storage);
+        let client_b = Arc::new(config_b);
+
+        // A's full handshake presents A's client identity and caches a ticket.
+        let client = handshake_with(&client_a, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert!(client.peer_identity().is_some());
+        assert!(resolves_a.load(Ordering::SeqCst) >= 1);
+
+        // B must not resume A: its different credential policy is a different
+        // security boundary even though the SNI and server are identical.
+        let before_b = resolves_b.load(Ordering::SeqCst);
+        let client = handshake_with(&client_b, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert!(client.peer_identity().is_some());
+        // A full handshake selects a client credential, proving B used its own
+        // resolver rather than inheriting A's authenticated session.
+        assert!(resolves_b.load(Ordering::SeqCst) > before_b);
+
+        // A's session remains resumable inside its own domain.
+        let client = handshake_with(&client_a, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+        assert!(client.peer_identity().is_some());
+    }
+}
+
+#[test]
+fn independent_equivalent_configs_share_resumption_domain() {
+    for provider in [
+        provider::DEFAULT_TLS13_PROVIDER,
+        provider::DEFAULT_TLS12_PROVIDER,
+    ] {
+        let kt = KeyType::default();
+        let storage = Arc::new(ClientStorage::new());
+        let server_config = Arc::new(make_server_config(kt, &provider));
+
+        // Two independently built configs: fresh verifier instances, fresh
+        // builder state, but identical inputs (same root store, same provider,
+        // no client auth).  Per the security-domain contract they hash the
+        // same and must share resumption through the common store.
+        let client_a = client_config_with_verifier(
+            &provider,
+            Arc::new(
+                webpki_server_verifier_builder(kt.client_root_store(), &provider)
+                    .build()
+                    .unwrap(),
+            ),
+            storage.clone(),
+        );
+        let client_b = client_config_with_verifier(
+            &provider,
+            Arc::new(
+                webpki_server_verifier_builder(kt.client_root_store(), &provider)
+                    .build()
+                    .unwrap(),
+            ),
+            storage,
+        );
+
+        // A warms the cache with a full handshake.
+        let client = handshake_with(&client_a, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+
+        // The semantically equivalent independent config resumes A's session.
+        let client = handshake_with(&client_b, &server_config);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+        assert!(client.peer_identity().is_some());
+    }
+}
+
+#[test]
+fn partitioned_tickets_are_still_consumed_once() {
+    // TLS1.3 only: the one-shot consumption rule applies to tickets.
+    let provider = provider::DEFAULT_TLS13_PROVIDER;
+    let kt = KeyType::default();
+    let storage = Arc::new(ClientStorage::new());
+    let server_config = Arc::new(make_server_config(kt, &provider));
+
+    let webpki = Arc::new(
+        webpki_server_verifier_builder(kt.client_root_store(), &provider)
+            .build()
+            .unwrap(),
+    );
+    let (verifier_a, _) = DomainServerVerifier::new(1, webpki.clone());
+    let (verifier_b, _) = DomainServerVerifier::new(2, webpki);
+    let client_a = client_config_with_verifier(&provider, verifier_a, storage.clone());
+    let client_b = client_config_with_verifier(&provider, verifier_b, storage.clone());
+
+    // A's full handshake inserts tickets under A's domain.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    let inserts = storage
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, ClientStorageOp::InsertTls13Ticket(_)))
+        .count();
+    assert!(inserts >= 1);
+    storage.ops_and_reset();
+
+    // B's handshake looks in B's domain, finds nothing and must not touch A's
+    // tickets: the failed lookup is recorded against B's key only.
+    let client = handshake_with(&client_b, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    let b_ops = storage.ops_and_reset();
+    assert!(
+        b_ops
+            .iter()
+            .any(|op| matches!(op, ClientStorageOp::TakeTls13Ticket(_, false)))
+    );
+    assert!(
+        !b_ops
+            .iter()
+            .any(|op| matches!(op, ClientStorageOp::TakeTls13Ticket(_, true)))
+    );
+
+    // A resumes and its ticket is handed out exactly once.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+    let a_ops = storage.ops_and_reset();
+    assert_eq!(
+        a_ops
+            .iter()
+            .filter(|op| matches!(op, ClientStorageOp::TakeTls13Ticket(_, true)))
+            .count(),
+        1,
+        "a ticket must be consumed at most once"
+    );
+
+    // B's lookup and A's successful resumption name different storage keys:
+    // the config hash component of the key keeps the domains apart despite
+    // the identical server name.
+    let b_key = b_ops
+        .iter()
+        .find_map(|op| match op {
+            ClientStorageOp::TakeTls13Ticket(key, _) => Some(key.config_hash),
+            _ => None,
+        })
+        .unwrap();
+    let a_key = a_ops
+        .iter()
+        .find_map(|op| match op {
+            ClientStorageOp::TakeTls13Ticket(key, true) => Some(key.config_hash),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(a_key, b_key);
+
+    // The resumed handshake rotated in a fresh ticket under A's own key,
+    // which A can use again.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+    let a_ops = storage.ops_and_reset();
+    assert!(a_ops.iter().any(
+        |op| matches!(op, ClientStorageOp::TakeTls13Ticket(key, true) if key.config_hash == a_key)
+    ));
+
+    // B likewise resumes from its own domain key, never A's.
+    let client = handshake_with(&client_b, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+    let b_ops = storage.ops_and_reset();
+    assert!(b_ops.iter().any(
+        |op| matches!(op, ClientStorageOp::TakeTls13Ticket(key, true) if key.config_hash == b_key)
+    ));
+    assert!(b_ops.iter().all(
+        |op| !matches!(op, ClientStorageOp::TakeTls13Ticket(key, true) if key.config_hash == a_key)
+    ));
+}
+
+#[test]
+fn ticket_expiry_is_enforced_within_each_security_domain() {
+    let kt = KeyType::default();
+    let server_config = Arc::new(make_server_config(kt, &provider::DEFAULT_TLS13_PROVIDER));
+    let clock = Arc::new(AdjustableClock::new());
+    let storage = Arc::new(ClientStorage::new());
+
+    let make_config = |domain: u8| {
+        let verifier = Arc::new(
+            webpki_server_verifier_builder(
+                kt.client_root_store(),
+                &provider::DEFAULT_TLS13_PROVIDER,
+            )
+            .build()
+            .unwrap(),
+        );
+        let (verifier, _) = DomainServerVerifier::new(domain, verifier);
+        let mut config = ClientConfig::builder_with_details(
+            provider::DEFAULT_TLS13_PROVIDER.into(),
+            clock.clone(),
+        )
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth()
+        .unwrap();
+        config.resumption = Resumption::store(storage.clone());
+        Arc::new(config)
+    };
+    let client_a = make_config(1);
+    let client_b = make_config(2);
+
+    // A caches a ticket whose lifetime is enforced by the client clock.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+
+    // Advance past every advertised ticket lifetime.
+    clock.advance(Duration::from_secs(7 * 24 * 60 * 60));
+
+    // A's expired ticket is no longer offered: the handshake falls back to
+    // full, and the authenticated identity is established afresh.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    assert!(client.peer_identity().is_some());
+
+    // B never held A's ticket at all, so expiry changes nothing for it: it
+    // still performs its own full handshake under its own security domain.
+    let client = handshake_with(&client_b, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    assert!(client.peer_identity().is_some());
+
+    // After a new full handshake A can resume again: expiry is per ticket and
+    // the domain partition itself is unaffected by time.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+    assert!(client.peer_identity().is_some());
+}
+
+#[test]
+fn tls12_session_expiry_is_enforced_within_each_security_domain() {
+    let provider = provider::DEFAULT_TLS12_PROVIDER;
+    let kt = KeyType::default();
+    let clock = Arc::new(AdjustableClock::new());
+    let storage = Arc::new(ClientStorage::new());
+    let server_config = Arc::new(make_server_config(kt, &provider));
+
+    let make_config = |domain: u8| {
+        let verifier = Arc::new(
+            webpki_server_verifier_builder(kt.client_root_store(), &provider)
+                .build()
+                .unwrap(),
+        );
+        let (verifier, _) = DomainServerVerifier::new(domain, verifier);
+        let mut config = ClientConfig::builder_with_details(provider.clone().into(), clock.clone())
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+            .unwrap();
+        config.resumption = Resumption::store(storage.clone());
+        Arc::new(config)
+    };
+    let client_a = make_config(1);
+    let client_b = make_config(2);
+
+    // A establishes and resumes a TLS1.2 session inside its own domain.
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+
+    // B shares the store but not A's security domain, so A's session is
+    // invisible to it.
+    let client = handshake_with(&client_b, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+
+    // Beyond the client-side lifetime, A's own session is no longer offered.
+    clock.advance(Duration::from_secs(8 * 24 * 60 * 60));
+    let client = handshake_with(&client_a, &server_config);
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    assert!(client.peer_identity().is_some());
 }
