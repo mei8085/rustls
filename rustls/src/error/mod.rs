@@ -1724,6 +1724,12 @@ pub enum ApiMisuse {
     /// [`Connection::set_resumption_data()`]: crate::Connection::set_resumption_data()
     ResumptionDataTooLarge,
 
+    /// Calling [`Connection::set_early_data_policy()`] must be done before
+    /// the `ClientHello` has been processed.
+    ///
+    /// [`Connection::set_early_data_policy()`]: crate::Connection::set_early_data_policy()
+    EarlyDataPolicyProvidedTooLate,
+
     /// [`KernelConnection::update_tx_secret()`] and associated are not available for TLS1.2 connections.
     ///
     /// [`KernelConnection::update_tx_secret()`]: crate::conn::kernel::KernelConnection::update_tx_secret()

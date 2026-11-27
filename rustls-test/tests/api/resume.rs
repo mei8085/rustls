@@ -16,7 +16,7 @@ use rustls::crypto::{CertificateIdentity, Identity, SelectedCredential, TicketPr
 use rustls::enums::{CertificateType, ProtocolVersion};
 use rustls::error::{ApiMisuse, Error, PeerMisbehaved};
 use rustls::pki_types::UnixTime;
-use rustls::server::{ServerSessionKey, Tls13Tickets};
+use rustls::server::{EarlyDataPolicy, ServerSessionKey, Tls13Tickets};
 use rustls::time_provider::TimeProvider;
 use rustls::{
     ClientConfig, ClientSide, Connection, HandshakeKind, ServerConfig, ServerSide, Tcp, VecInput,
@@ -1044,6 +1044,66 @@ fn rejected_early_data_is_skipped() {
         server_read(&mut server, &mut buf.server_input, &mut buf.server_output),
         (Vec::new(), b"normal".to_vec())
     );
+}
+
+#[test]
+fn early_data_rejected_by_connection_policy() {
+    let (client_config, server_config) = early_data_configs();
+
+    // The server config allows early data, but this connection rejects it.
+    let (mut client, mut server, mut buf) = resumable_pair(&client_config, &server_config);
+    server
+        .set_early_data_policy(EarlyDataPolicy::Reject)
+        .unwrap();
+
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(b"early".into(), &mut buf.client_output)
+            .unwrap(),
+        5
+    );
+    transfer(&mut buf.client_output, &mut buf.server_input);
+    assert_eq!(
+        server_read(&mut server, &mut buf.server_input, &mut buf.server_output),
+        (Vec::new(), Vec::new())
+    );
+
+    let mut received_early_data = Vec::new();
+    buf.handshake_collecting_early_data(&mut client, &mut server, &mut received_early_data);
+
+    // the early data was rejected and skipped, but the session still resumed
+    assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
+    assert!(!client.side().is_early_data_accepted());
+    assert!(client.early_data().is_none());
+    assert!(received_early_data.is_empty());
+
+    client
+        .write(b"normal".into(), &mut buf.client_output)
+        .unwrap();
+    transfer(&mut buf.client_output, &mut buf.server_input);
+    assert_eq!(
+        server_read(&mut server, &mut buf.server_input, &mut buf.server_output),
+        (Vec::new(), b"normal".to_vec())
+    );
+
+    // a further connection sharing the same config is unaffected by the
+    // connection-level policy of the previous one
+    let (mut client, mut server, mut buf) =
+        make_pair_for_arc_configs(&client_config, &server_config);
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(b"early".into(), &mut buf.client_output)
+            .unwrap(),
+        5
+    );
+    let mut received_early_data = Vec::new();
+    buf.handshake_collecting_early_data(&mut client, &mut server, &mut received_early_data);
+    assert_eq!(&received_early_data[..], b"early");
+    assert!(client.side().is_early_data_accepted());
 }
 
 #[test]

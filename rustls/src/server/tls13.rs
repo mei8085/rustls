@@ -65,11 +65,11 @@ mod client_hello {
     };
     use crate::quic;
     use crate::sealed::Sealed;
-    use crate::server::Tls13ServerSessionValue;
     use crate::server::hs::{
         ClientHelloInput, ExpectClientHello, ServerHandler, Tls13Extensions,
         Tls13RetryableExtensions,
     };
+    use crate::server::{EarlyDataPolicy, Tls13ServerSessionValue};
     use crate::tls13::Tls13ProtocolSuite;
     use crate::tls13::key_schedule::{
         EarlyTrafficDecrypter, KeyScheduleEarlyServer, KeyScheduleHandshake,
@@ -134,6 +134,7 @@ mod client_hello {
                 protocol: st.protocol,
                 sni: st.sni,
                 resumption_data: st.resumption_data,
+                early_data_policy: st.early_data_policy,
             };
 
             let hello = RetryableClientHello::new(input, context.protocol)?;
@@ -149,6 +150,7 @@ mod client_hello {
         protocol: Protocol,
         sni: Option<DnsName<'static>>,
         resumption_data: Vec<u8>,
+        early_data_policy: EarlyDataPolicy,
     }
 
     /// `ClientHello` elements that can be varied by a `HelloRetryRequest`.
@@ -421,6 +423,7 @@ mod client_hello {
                 self.extensions.common.alpn_protocol(),
                 suite.suite(),
                 &cx.config,
+                cx.early_data_policy,
             );
 
             let retryable = Tls13RetryableExtensions {
@@ -831,6 +834,7 @@ mod client_hello {
         chosen_alpn_protocol: Option<&ApplicationProtocol<'_>>,
         suite: &'static Tls13CipherSuite,
         config: &ServerConfig,
+        early_data_policy: EarlyDataPolicy,
     ) -> EarlyDataDecision {
         let rejected_or_disabled = match early_data_requested {
             true => EarlyDataDecision::RequestedButRejected,
@@ -842,9 +846,12 @@ mod client_hello {
             return rejected_or_disabled;
         };
 
-        /* Non-zero max_early_data_size controls whether early_data is allowed at all.
+        /* Non-zero max_early_data_size controls whether early_data is allowed at all,
+         * unless the connection-level policy rejects early data for this connection.
          * We also require stateful resumption. */
-        let early_data_configured = config.max_early_data_size > 0 && config.ticketer.is_none();
+        let early_data_configured = config.max_early_data_size > 0
+            && config.ticketer.is_none()
+            && early_data_policy.permits_early_data();
 
         /* "For PSKs provisioned via NewSessionTicket, a server MUST validate
          *  that the ticket age for the selected PSK identity (computed by

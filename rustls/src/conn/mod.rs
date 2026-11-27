@@ -15,7 +15,7 @@ use crate::error::{ApiMisuse, Error};
 use crate::kernel::KernelState;
 use crate::msgs::{Delocator, Message, Random, ServerExtensionsInput};
 use crate::quic::{self, QuicOutput};
-use crate::server::{ChooseConfig, ServerConfig, ServerSide};
+use crate::server::{ChooseConfig, EarlyDataPolicy, ServerConfig, ServerSide};
 use crate::suites::{ExtractedSecrets, PartiallyExtractedSecrets};
 use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleTrafficSend;
@@ -317,6 +317,28 @@ impl<T: Transport> Connection<ServerSide, T> {
         }
         match &mut self.state {
             Ok(st) => st.set_resumption_data(data),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    /// Set the connection-level policy for accepting early ("0-RTT") data.
+    ///
+    /// Connections sharing a [`ServerConfig`] can have different exposure to replayed
+    /// early data.  This allows the application to reject early data for this
+    /// connection only — before the protocol-level acceptance decision is made —
+    /// without modifying the shared configuration.
+    ///
+    /// The default is [`EarlyDataPolicy::Unset`], which defers to
+    /// [`ServerConfig::max_early_data_size`][crate::ServerConfig::max_early_data_size].
+    /// With [`EarlyDataPolicy::Reject`], any early data offered by the client is
+    /// rejected and skipped; the handshake otherwise proceeds as normal and session
+    /// resumption is still permitted.
+    ///
+    /// This must be called before the client's `ClientHello` is processed; otherwise
+    /// [`ApiMisuse::EarlyDataPolicyProvidedTooLate`] is returned.
+    pub fn set_early_data_policy(&mut self, policy: EarlyDataPolicy) -> Result<(), Error> {
+        match &mut self.state {
+            Ok(st) => st.set_early_data_policy(policy),
             Err(e) => Err(e.clone()),
         }
     }

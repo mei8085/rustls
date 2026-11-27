@@ -21,7 +21,8 @@ use crate::error::Error;
 use crate::msgs::ServerExtensionsInput;
 use crate::quic::{FromConn, Quic, QuicEvent, QuicOutput};
 use crate::server::{
-    ChooseConfig, ClientHello, ServerConfig, ServerHandshake, ServerSide, ServerState,
+    ChooseConfig, ClientHello, EarlyDataPolicy, ServerConfig, ServerHandshake, ServerSide,
+    ServerState,
 };
 use crate::sync::Arc;
 use crate::tracing::trace;
@@ -138,6 +139,18 @@ impl<T: Transport> Accepted<T> {
         let ch = self.choose_config.client_hello();
         trace!("Accepted::client_hello(): {ch:#?}");
         ch
+    }
+
+    /// Set the connection-level policy for accepting early ("0-RTT") data.
+    ///
+    /// This has the same effect as
+    /// [`Connection::set_early_data_policy()`][crate::Connection::set_early_data_policy],
+    /// and allows the decision to be made from the [`ClientHello`] obtained via
+    /// [`Self::client_hello()`], before [`Self::choose_config()`] continues the
+    /// handshake.
+    pub fn set_early_data_policy(&mut self, policy: EarlyDataPolicy) {
+        self.choose_config
+            .set_early_data_policy(policy);
     }
 
     pub(crate) fn partial_choose_config(

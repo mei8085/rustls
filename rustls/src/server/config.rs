@@ -150,6 +150,12 @@ pub struct ServerConfig {
     /// or not.  It is therefore recommended to include some slop in
     /// this value to account for the unknown amount of ciphertext
     /// expansion in the latter case.
+    ///
+    /// This setting applies to every connection using this config.  To refuse
+    /// early data for an individual connection — without changing this shared
+    /// configuration — use
+    /// [`Connection::set_early_data_policy()`][crate::Connection::set_early_data_policy]
+    /// with [`EarlyDataPolicy::Reject`][super::EarlyDataPolicy::Reject].
     pub max_early_data_size: u32,
 
     /// Whether the server should send "0.5RTT" data.  This means the server

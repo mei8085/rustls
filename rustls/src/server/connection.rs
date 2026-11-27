@@ -45,6 +45,7 @@ impl<T: Transport> Connection<ServerSide, T> {
                 config,
                 extra_exts,
                 Vec::new(),
+                EarlyDataPolicy::default(),
                 protocol,
             ))
             .into()),
@@ -132,6 +133,47 @@ impl TryFrom<Connection<ServerSide, Tcp>> for ServerHandshake {
 
             ServerNext::Complete(conn) => Self::Complete(conn),
         })
+    }
+}
+
+/// The policy for accepting early ("0-RTT") data on a single server connection.
+///
+/// Connections that share a [`ServerConfig`] can have different exposure to replayed
+/// early data: a non-zero [`ServerConfig::max_early_data_size`] expresses that the
+/// server *may* accept early data, but cannot express whether the application is
+/// willing to accept the replay risk for *this* connection.  This policy allows the
+/// application to make that decision per connection, before the protocol-level
+/// acceptance decision is made, without modifying the shared configuration.
+///
+/// Set this via [`Connection::set_early_data_policy()`][crate::Connection::set_early_data_policy]
+/// or [`Accepted::set_early_data_policy()`][super::Accepted::set_early_data_policy].
+///
+/// [`ServerConfig`]: crate::ServerConfig
+/// [`ServerConfig::max_early_data_size`]: crate::ServerConfig::max_early_data_size
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EarlyDataPolicy {
+    /// Defer to [`ServerConfig::max_early_data_size`][crate::ServerConfig::max_early_data_size].
+    ///
+    /// This is the default, and preserves the behavior of the shared configuration.
+    #[default]
+    Unset,
+
+    /// Reject early data for this connection, even if the configuration allows it.
+    ///
+    /// The handshake otherwise proceeds as normal: a protocol-conforming handshake
+    /// completes and session resumption is still permitted, but any early data
+    /// offered by the client is rejected and skipped.  Successfully resuming a
+    /// session does not imply that the replay risk of early data was accepted.
+    Reject,
+}
+
+impl EarlyDataPolicy {
+    pub(crate) fn permits_early_data(&self) -> bool {
+        match self {
+            Self::Unset => true,
+            Self::Reject => false,
+        }
     }
 }
 

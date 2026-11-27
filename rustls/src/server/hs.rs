@@ -7,7 +7,7 @@ use core::fmt;
 use pki_types::DnsName;
 
 use super::config::{CipherSuiteSelector, OfferedKxGroup, VersionSuiteSelector};
-use super::{ClientHello, ServerConfig};
+use super::{ClientHello, EarlyDataPolicy, ServerConfig};
 use crate::SupportedCipherSuite;
 use crate::common_state::{Event, Output, OutputEvent, Protocol};
 use crate::conn::{ConnectionRandoms, Input, State, VerifySidePeerIdentity};
@@ -61,6 +61,16 @@ impl ServerState {
             Self::ClientHello(e) => e.set_resumption_data(resumption_data),
             _ => Err(ApiMisuse::ResumptionDataProvidedTooLate.into()),
         }
+    }
+
+    pub(crate) fn set_early_data_policy(&mut self, policy: EarlyDataPolicy) -> Result<(), Error> {
+        match self {
+            Self::ReadClientHello(e) => e.early_data_policy = policy,
+            Self::ChooseConfig(e) => e.set_early_data_policy(policy),
+            Self::ClientHello(e) => e.early_data_policy = policy,
+            _ => return Err(ApiMisuse::EarlyDataPolicyProvidedTooLate.into()),
+        }
+        Ok(())
     }
 }
 
@@ -461,6 +471,7 @@ pub(super) struct CertificateTypes {
 pub(crate) struct ReadClientHello {
     protocol: Protocol,
     resumption_data: Vec<u8>,
+    early_data_policy: EarlyDataPolicy,
 }
 
 impl ReadClientHello {
@@ -468,6 +479,7 @@ impl ReadClientHello {
         Self {
             protocol,
             resumption_data: Vec::new(),
+            early_data_policy: EarlyDataPolicy::default(),
         }
     }
 
@@ -483,6 +495,7 @@ impl ReadClientHello {
                 aligned_handshake: input.aligned_handshake,
             },
             resumption_data: self.resumption_data,
+            early_data_policy: self.early_data_policy,
             protocol: self.protocol,
         })
         .into())
@@ -503,6 +516,7 @@ impl From<ReadClientHello> for ServerState {
 pub(crate) struct ChooseConfig {
     protocol: Protocol,
     resumption_data: Vec<u8>,
+    early_data_policy: EarlyDataPolicy,
     client_hello: Input<'static>,
 }
 
@@ -513,8 +527,14 @@ impl ChooseConfig {
         extra_exts: ServerExtensionsInput,
         output: &mut dyn Output<'_>,
     ) -> Result<ServerState, Error> {
-        ExpectClientHello::new(config, extra_exts, self.resumption_data, self.protocol)
-            .with_input(ClientHelloInput::from_input(&self.client_hello)?, output)
+        ExpectClientHello::new(
+            config,
+            extra_exts,
+            self.resumption_data,
+            self.early_data_policy,
+            self.protocol,
+        )
+        .with_input(ClientHelloInput::from_input(&self.client_hello)?, output)
     }
 
     pub(crate) fn client_hello(&self) -> ClientHello<'_> {
@@ -539,6 +559,10 @@ impl ChooseConfig {
         self.resumption_data = resumption_data.to_vec();
         Ok(())
     }
+
+    pub(crate) fn set_early_data_policy(&mut self, policy: EarlyDataPolicy) {
+        self.early_data_policy = policy;
+    }
 }
 
 impl From<Box<ChooseConfig>> for ServerState {
@@ -555,6 +579,7 @@ pub(crate) struct ExpectClientHello {
     pub(super) session_id: SessionId,
     pub(super) sni: Option<DnsName<'static>>,
     pub(super) resumption_data: Vec<u8>,
+    pub(super) early_data_policy: EarlyDataPolicy,
     pub(super) using_ems: bool,
 }
 
@@ -563,6 +588,7 @@ impl ExpectClientHello {
         config: Arc<ServerConfig>,
         extra_exts: ServerExtensionsInput,
         resumption_data: Vec<u8>,
+        early_data_policy: EarlyDataPolicy,
         protocol: Protocol,
     ) -> Self {
         let mut transcript_buffer = HandshakeHashBuffer::new();
@@ -579,6 +605,7 @@ impl ExpectClientHello {
             session_id: SessionId::empty(),
             sni: None,
             resumption_data,
+            early_data_policy,
             using_ems: false,
         }
     }

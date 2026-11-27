@@ -13,7 +13,7 @@ use rustls::error::{
     PeerMisbehaved,
 };
 use rustls::quic::{self, ClientHandshake, Quic, QuicEvent, ServerHandshake, Side, Space};
-use rustls::server::Tls13Tickets;
+use rustls::server::{EarlyDataPolicy, Tls13Tickets};
 use rustls::{
     CipherSuiteCommon, ClientSide, Connection, HandshakeKind, ServerSide, SideData, SliceInput,
     Tls13CipherSuite,
@@ -204,6 +204,66 @@ fn test_quic_handshake() {
         server_next.local.as_ref(),
         client_next.remote.as_ref()
     ));
+}
+
+#[test]
+fn test_quic_early_data_rejected_by_connection_policy() {
+    let kt = KeyType::default();
+    let provider = provider::DEFAULT_TLS13_PROVIDER;
+    let mut client_config = make_client_config(kt, &provider);
+    client_config.enable_early_data = true;
+    let client_config = Arc::new(client_config);
+    let mut server_config = make_server_config(kt, &provider);
+    server_config.max_early_data_size = 0xffffffff;
+    let server_config = Arc::new(server_config);
+    let client_params = &b"client params"[..];
+    let server_params = &b"server params"[..];
+
+    // full handshake, so the client obtains a resumable session
+    let mut client = client_config
+        .connect(server_name("localhost"))
+        .build_quic(quic::Version::V1, client_params.into())
+        .unwrap();
+    let mut server = Connection::new_quic(
+        server_config.clone(),
+        quic::Version::V1,
+        server_params.into(),
+    )
+    .unwrap();
+    quic_transfer(&mut client, &mut server).unwrap();
+    quic_transfer(&mut server, &mut client).unwrap();
+    quic_transfer(&mut client, &mut server).unwrap();
+    quic_transfer(&mut server, &mut client).unwrap();
+    assert_eq!(client.tls13_tickets_received(), 2);
+
+    // 0-RTT attempt against a connection that rejects early data, despite the
+    // shared config allowing it
+    let mut client = client_config
+        .connect(server_name("localhost"))
+        .build_quic(quic::Version::V1, client_params.into())
+        .unwrap();
+    let mut server = Connection::new_quic(
+        server_config.clone(),
+        quic::Version::V1,
+        server_params.into(),
+    )
+    .unwrap();
+    server
+        .set_early_data_policy(EarlyDataPolicy::Reject)
+        .unwrap();
+
+    quic_transfer(&mut client, &mut server).unwrap();
+    // the server must not expose 0-RTT keys to the application
+    assert!(server.zero_rtt_keys().is_none());
+
+    quic_transfer(&mut server, &mut client).unwrap();
+    quic_transfer(&mut client, &mut server).unwrap();
+    quic_transfer(&mut server, &mut client).unwrap();
+
+    // the session resumed, but early data was not accepted
+    assert!(!server.is_handshaking());
+    assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
+    assert!(!client.side().is_early_data_accepted());
 }
 
 #[test]
@@ -534,6 +594,70 @@ fn test_quic_acceptor_exposes_zero_rtt_keys_before_completion() {
     };
     assert_eq!(server.quic_transport_parameters(), Some(client_params));
     assert!(server.zero_rtt_keys().is_some());
+    assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
+}
+
+#[test]
+fn test_quic_acceptor_rejects_zero_rtt_by_connection_policy() {
+    let kt = KeyType::default();
+    let provider = provider::DEFAULT_TLS13_PROVIDER;
+
+    let mut client_config = make_client_config(kt, &provider);
+    client_config.enable_early_data = true;
+    let client_config = Arc::new(client_config);
+
+    let mut server_config = make_server_config(kt, &provider);
+    server_config.max_early_data_size = 0xffff_ffff;
+    let server_config = Arc::new(server_config);
+
+    let client_params: &[u8] = b"client params";
+    let server_params: &[u8] = b"server params";
+
+    let mut client = client_config
+        .connect(server_name("localhost"))
+        .build_quic(quic::Version::V1, client_params.into())
+        .unwrap();
+    let mut server = Connection::new_quic(
+        server_config.clone(),
+        quic::Version::V1,
+        server_params.to_vec(),
+    )
+    .unwrap();
+    do_quic_handshake(&mut client, &mut server);
+    quic_transfer(&mut server, &mut client).unwrap();
+    quic_transfer(&mut client, &mut server).unwrap();
+    assert!(client.tls13_tickets_received() > 0);
+
+    let mut client = client_config
+        .connect(server_name("localhost"))
+        .build_quic(quic::Version::V1, client_params.into())
+        .unwrap();
+
+    let mut client_initial = flatten_events(&mut client);
+    assert!(client.zero_rtt_keys().is_some());
+    let ServerHandshake::Accepted(mut accepted) = ServerHandshake::start(quic::Version::V1)
+        .process(
+            &mut SliceInput::new(&mut client_initial),
+            &mut vec![],
+            Space::Initial,
+        )
+        .unwrap()
+    else {
+        panic!("unexpected state after ClientHello");
+    };
+
+    // reject early data for this connection only, before choosing the config
+    accepted.set_early_data_policy(EarlyDataPolicy::Reject);
+
+    let ServerHandshake::NeedsInput(server) = accepted
+        .choose_config(server_config, server_params.to_vec(), &mut vec![])
+        .unwrap()
+    else {
+        panic!("unexpected state after choosing config");
+    };
+    assert_eq!(server.quic_transport_parameters(), Some(client_params));
+    // no 0-RTT keys are exposed, but the session still resumed
+    assert!(server.zero_rtt_keys().is_none());
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
 }
 

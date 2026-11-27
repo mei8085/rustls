@@ -7,7 +7,7 @@ use pki_types::UnixTime;
 
 use super::hs::ClientHelloInput;
 use super::{
-    CommonServerSessionValue, ServerConfig, ServerSessionKey, ServerSessionValue,
+    CommonServerSessionValue, EarlyDataPolicy, ServerConfig, ServerSessionKey, ServerSessionValue,
     Tls13ServerSessionValue,
 };
 use crate::conn::{Input, VecInput};
@@ -25,7 +25,7 @@ use crate::crypto::{
     SingleCredential, TEST_PROVIDER, TLS13_TEST_SUITE, tls12, tls12_only,
 };
 use crate::enums::{ApplicationProtocol, CertificateType, ProtocolVersion};
-use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
+use crate::error::{ApiMisuse, Error, PeerIncompatible, PeerMisbehaved};
 use crate::msgs::{
     ClientExtensions, ClientHelloPayload, Codec, Compression, HEADER_SIZE, HandshakeMessagePayload,
     HandshakePayload, KeyShareEntry, Message, MessagePayload, PresharedKeyBinder,
@@ -521,7 +521,7 @@ fn second_client_hello_cannot_change_alpn() {
 
 #[test]
 fn early_data_accepted_for_first_psk_identity() {
-    let (selected, early_data_accepted) = resume_with_early_data(0);
+    let (selected, early_data_accepted) = resume_with_early_data(0, EarlyDataPolicy::Unset);
     assert_eq!(selected, Some(0));
     assert!(early_data_accepted);
 }
@@ -531,14 +531,57 @@ fn early_data_rejected_for_later_psk_identity() {
     // RFC 9846 section 4.3.10: "In order to accept early data, the server MUST have
     // accepted a PSK cipher suite and selected the first key offered in the client's
     // "pre_shared_key" extension." The server may still resume with a later PSK.
-    let (selected, early_data_accepted) = resume_with_early_data(1);
+    let (selected, early_data_accepted) = resume_with_early_data(1, EarlyDataPolicy::Unset);
     assert_eq!(selected, Some(1));
     assert!(!early_data_accepted);
 }
 
+#[test]
+fn early_data_rejected_by_connection_policy() {
+    // The connection-level policy rejects early data even though the config allows
+    // it; the PSK is still accepted and the session resumes.
+    let (selected, early_data_accepted) = resume_with_early_data(0, EarlyDataPolicy::Reject);
+    assert_eq!(selected, Some(0));
+    assert!(!early_data_accepted);
+}
+
+#[test]
+fn early_data_policy_provided_too_late() {
+    let mut config = ServerConfig::builder(TEST_PROVIDER.clone().into())
+        .with_no_client_auth()
+        .with_single_cert(server_identity(), server_key())
+        .unwrap();
+    config.max_early_data_size = 1024;
+
+    let mut conn = Connection::new(config.into()).unwrap();
+    conn.set_early_data_policy(EarlyDataPolicy::Reject)
+        .unwrap();
+
+    let ch = Message {
+        version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
+        payload: MessagePayload::handshake(HandshakeMessagePayload(HandshakePayload::ClientHello(
+            minimal_client_hello(),
+        ))),
+    };
+    let mut input = VecInput::default();
+    input
+        .read(&mut ch.into_wire_bytes().as_slice())
+        .unwrap();
+    let mut flight = vec![];
+    conn.read_tls(&mut input, &mut flight)
+        .handle_all(&mut Vec::new())
+        .unwrap();
+
+    // the ClientHello has been processed: the policy can no longer be changed
+    assert_eq!(
+        conn.set_early_data_policy(EarlyDataPolicy::Unset),
+        Err(ApiMisuse::EarlyDataPolicyProvidedTooLate.into())
+    );
+}
+
 /// Offer a resumable PSK at `index` (preceded by unknown identities) along with an
 /// early data request, returning the selected PSK index and whether early data was accepted.
-fn resume_with_early_data(index: usize) -> (Option<u16>, bool) {
+fn resume_with_early_data(index: usize, policy: EarlyDataPolicy) -> (Option<u16>, bool) {
     let mut config = ServerConfig::builder(TEST_PROVIDER.clone().into())
         .with_no_client_auth()
         .with_single_cert(server_identity(), server_key())
@@ -612,6 +655,8 @@ fn resume_with_early_data(index: usize) -> (Option<u16>, bool) {
         .unwrap();
 
     let mut conn = Connection::new(config.into()).unwrap();
+    conn.set_early_data_policy(policy)
+        .unwrap();
     let mut flight = vec![];
     conn.read_tls(&mut input, &mut flight)
         .handle_all(&mut Vec::new())
