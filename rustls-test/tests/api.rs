@@ -33,6 +33,8 @@ mod tests_with_ring {
     mod split;
     #[path = "api/api.rs"]
     mod tests;
+    #[path = "api/vhost_acceptor.rs"]
+    mod vhost_acceptor;
 }
 
 #[path = "."]
@@ -67,4 +69,6 @@ mod tests_with_aws_lc_rs {
     mod split;
     #[path = "api/api.rs"]
     mod tests;
+    #[path = "api/vhost_acceptor.rs"]
+    mod vhost_acceptor;
 }
