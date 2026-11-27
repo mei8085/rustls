@@ -5,6 +5,8 @@
 mod tests_with_ring {
     rustls_test::provider_ring!();
 
+    #[path = "api/cipher_suite_selection.rs"]
+    mod cipher_suite_selection;
     #[path = "api/client_cert_verifier.rs"]
     mod client_cert_verifier;
     #[path = "api/compress.rs"]
@@ -39,6 +41,8 @@ mod tests_with_ring {
 mod tests_with_aws_lc_rs {
     rustls_test::provider_aws_lc_rs!();
 
+    #[path = "api/cipher_suite_selection.rs"]
+    mod cipher_suite_selection;
     #[path = "api/client_cert_verifier.rs"]
     mod client_cert_verifier;
     #[path = "api/compress.rs"]

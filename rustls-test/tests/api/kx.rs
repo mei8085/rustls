@@ -778,3 +778,75 @@ impl MockKxSelectCall {
         self.return_value
     }
 }
+
+/// A `KeyExchangeSelector` may be implemented outside this crate, so its result
+/// is advisory: the group actually used must be the provider's own value for an
+/// offered group, not whatever implementation the selector hands back.
+#[test]
+fn kx_selector_cannot_substitute_another_implementation() {
+    #[derive(Debug)]
+    struct Substitute;
+
+    impl KeyExchangeSelector for Substitute {
+        fn select_key_exchange(
+            &self,
+            client: &mut dyn Iterator<Item = OfferedKxGroup>,
+            _server: &[&'static dyn SupportedKxGroup],
+        ) -> Option<&'static dyn SupportedKxGroup> {
+            // Accept the offered group, but hand back a different implementation
+            // that reports the same `NamedGroup`.
+            let offered = client.next()?;
+            Some(if offered.group.name() == SHADOW_X25519.name() {
+                &SHADOW_X25519
+            } else {
+                offered.group
+            })
+        }
+    }
+
+    static SUBSTITUTE: Substitute = Substitute;
+
+    let kx_groups = &[provider::kx_group::X25519];
+    let client_config = make_client_config_with_kx_groups(
+        KeyType::default(),
+        kx_groups.to_vec(),
+        &provider::DEFAULT_PROVIDER,
+    );
+    let mut server_config = make_server_config_with_kx_groups(
+        KeyType::default(),
+        kx_groups.to_vec(),
+        &provider::DEFAULT_PROVIDER,
+    );
+    server_config.kx_selector = &SUBSTITUTE;
+
+    let (mut client, mut server, mut buf) = make_pair_for_configs(client_config, server_config);
+    buf.handshake(&mut client, &mut server);
+    // The negotiated group is the provider's `X25519`, not the selector's
+    // look-alike, so the handshake completes normally and the recorded group is
+    // the real one.
+    let negotiated = server
+        .negotiated_key_exchange_group()
+        .expect("group is negotiated");
+    assert_eq!(negotiated.name(), NamedGroup::X25519);
+    assert!(
+        !core::ptr::eq(negotiated, &SHADOW_X25519 as &dyn SupportedKxGroup),
+        "selection must not adopt the selector's substitute implementation"
+    );
+}
+
+/// An `X25519`-named group that is distinct from the provider's own, used to
+/// check that a selector cannot swap implementations by name.
+#[derive(Debug)]
+struct ShadowX25519;
+
+static SHADOW_X25519: ShadowX25519 = ShadowX25519;
+
+impl SupportedKxGroup for ShadowX25519 {
+    fn start(&self) -> Result<StartedKeyExchange, Error> {
+        panic!("the shadow group must never be used to start a key exchange")
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::X25519
+    }
+}

@@ -894,11 +894,18 @@ pub trait CipherSuiteSelector: Debug + Send + Sync {
     /// Choose a cipher suite, given the client's and server's options, in preference order.
     ///
     /// The `client` list is generated in order from the [`CipherSuite`] values received in the
-    /// `ClientHello`, filtered to only contain suites that the server supports. The `server`
-    /// list comes from the [`ServerConfig`]'s [`CryptoProvider`].
+    /// `ClientHello`, filtered to only contain suites that the server supports, that suit the
+    /// certificate's signing key, that are usable with the connection's protocol, and for which
+    /// a key exchange group is available. The `server` list comes from the
+    /// [`ServerConfig`]'s [`CryptoProvider`] and is _not_ so filtered: it may contain suites the
+    /// client did not offer, or that this connection cannot use.
     ///
     /// Yields the chosen cipher suite supported by both sides, or `None` to indicate that no
-    /// mutually supported cipher suite could be agreed on.
+    /// mutually supported cipher suite could be agreed on. The result must come from `client`;
+    /// a suite that is not in that list is ignored, and the handshake fails with
+    /// [`PeerIncompatible::NoCipherSuitesInCommon`] rather than being sent to the client.
+    ///
+    /// [`PeerIncompatible::NoCipherSuitesInCommon`]: crate::error::PeerIncompatible::NoCipherSuitesInCommon
     fn select_tls12_cipher_suite(
         &self,
         client: &mut dyn Iterator<Item = &'static Tls12CipherSuite>,
@@ -908,11 +915,18 @@ pub trait CipherSuiteSelector: Debug + Send + Sync {
     /// Choose a cipher suite, given the client's and server's options, in preference order.
     ///
     /// The `client` list is generated in order from the [`CipherSuite`] values received in the
-    /// `ClientHello`, filtered to only contain suites that the server supports. The `server`
-    /// list comes from the [`ServerConfig`]'s [`CryptoProvider`].
+    /// `ClientHello`, filtered to only contain suites that the server supports, that suit the
+    /// certificate's signing key, that are usable with the connection's protocol, and for which
+    /// a key exchange group is available. The `server` list comes from the
+    /// [`ServerConfig`]'s [`CryptoProvider`] and is _not_ so filtered: it may contain suites the
+    /// client did not offer, or that this connection cannot use.
     ///
     /// Yields the chosen cipher suite supported by both sides, or `None` to indicate that no
-    /// mutually supported cipher suite could be agreed on.
+    /// mutually supported cipher suite could be agreed on. The result must come from `client`;
+    /// a suite that is not in that list is ignored, and the handshake fails with
+    /// [`PeerIncompatible::NoCipherSuitesInCommon`] rather than being sent to the client.
+    ///
+    /// [`PeerIncompatible::NoCipherSuitesInCommon`]: crate::error::PeerIncompatible::NoCipherSuitesInCommon
     fn select_tls13_cipher_suite(
         &self,
         client: &mut dyn Iterator<Item = &'static Tls13CipherSuite>,

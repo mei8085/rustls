@@ -744,27 +744,52 @@ impl ExpectClientHello {
         // proposes FFDHE4096 and we only support FFDHE2048), so we ignore that requirement here,
         // and continue to send HandshakeFailure.
 
-        let mut client_suites = client_suites
+        let protocol = self.protocol;
+        let client_offered = client_suites;
+
+        // The boundary every `CipherSuiteSelector` must respect: a suite is
+        // usable only if the certificate's signing key, the connection's
+        // protocol, and an available key exchange group all admit it. Note that
+        // the selector's `server` argument is the provider's whole list, which
+        // can include suites the client did not offer, or that this connection
+        // cannot use.
+        let usable = |suite: &'static T| {
+            // Reduce our supported ciphersuites by the certified key's algorithm.
+            suite.usable_for_signature_scheme(sig_scheme)
+                // And usable by the current protocol
+                && suite.usable_for_protocol(protocol)
+                // And support for one of the key exchange groups
+                && (ecdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::ECDHE)
+                    || ffdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE))
+        };
+
+        let mut client_suites = client_offered
             .iter()
             .filter_map(|&suite| {
                 let &suite = suites
                     .iter()
                     .find(|ss| ss.suite() == suite)?;
-
-                // Reduce our supported ciphersuites by the certified key's algorithm.
-                (suite.usable_for_signature_scheme(sig_scheme)
-                // And usable by the current protocol
-                && suite.usable_for_protocol(self.protocol)
-                // And support for one of the key exchange groups
-                && (ecdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::ECDHE)
-                || ffdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE)))
-                .then_some(suite)
+                usable(suite).then_some(suite)
             });
 
         let suite = self
             .config
             .cipher_suite_selector
             .select(&mut client_suites, suites)
+            .and_then(|chosen| {
+                // A `CipherSuiteSelector` may be implemented outside this crate,
+                // so its answer is advisory: it has to name a suite that is both
+                // configured by the provider and was offered to it. Recheck the
+                // choice against the same constraints used to build the offered
+                // set, and return our own static suite rather than the
+                // selector's value. This stops a selector re-adding a suite the
+                // client did not offer, or one unusable for this certificate,
+                // protocol version or key exchange.
+                let &chosen = suites
+                    .iter()
+                    .find(|ss| ss.suite() == chosen.suite())?;
+                (client_offered.contains(&chosen.suite()) && usable(chosen)).then_some(chosen)
+            })
             .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
 
         // Finally, choose a key exchange group that is compatible with the selected cipher
@@ -793,7 +818,15 @@ impl ExpectClientHello {
             .config
             .kx_selector
             .select_key_exchange(&mut offered(), &self.config.provider.kx_groups)
-            .filter(|chosen| offered().any(|offer| offer.group.name() == chosen.name()));
+            .and_then(|chosen| {
+                // As with the cipher suite selector, the `KeyExchangeSelector`
+                // may be implemented outside this crate, so only accept a group
+                // that is in the offered set, and use the provider's own group
+                // value rather than the selector's.
+                offered()
+                    .find(|offer| offer.group.name() == chosen.name())
+                    .map(|offer| offer.group)
+            });
 
         match selected {
             Some(skxg) => Ok((suite, skxg)),
