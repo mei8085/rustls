@@ -27,6 +27,8 @@ mod tests_with_ring {
     mod resolve;
     #[path = "api/resume.rs"]
     mod resume;
+    #[path = "api/server_alpn.rs"]
+    mod server_alpn;
     #[path = "api/server_cert_verifier.rs"]
     mod server_cert_verifier;
     #[path = "api/split.rs"]
@@ -61,6 +63,8 @@ mod tests_with_aws_lc_rs {
     mod resolve;
     #[path = "api/resume.rs"]
     mod resume;
+    #[path = "api/server_alpn.rs"]
+    mod server_alpn;
     #[path = "api/server_cert_verifier.rs"]
     mod server_cert_verifier;
     #[path = "api/split.rs"]

@@ -388,6 +388,33 @@ pub(crate) enum TransportParameters {
 pub(crate) struct ServerExtensionsInput {
     /// QUIC transport parameters
     pub(crate) transport_parameters: Option<TransportParameters>,
+
+    /// Protocols to prefer when selecting ALPN for this connection, most preferred first.
+    ///
+    /// This is scoped to a single connection and never modifies the shared
+    /// `ServerConfig`: it only changes the order in which the protocols configured in
+    /// `ServerConfig::alpn_protocols` are considered.  `None` means the configuration
+    /// order is used, as before.
+    pub(crate) alpn: Option<Vec<ApplicationProtocol<'static>>>,
+}
+
+impl ServerExtensionsInput {
+    /// Prefer `alpn` for this connection when selecting an ALPN protocol.
+    ///
+    /// An empty preference is equivalent to not setting one.
+    pub(crate) fn with_alpn(mut self, alpn: Vec<ApplicationProtocol<'static>>) -> Self {
+        self.alpn = match alpn.is_empty() {
+            true => None,
+            false => Some(alpn),
+        };
+        self
+    }
+
+    /// Set the QUIC transport parameters to send.
+    pub(crate) fn with_transport_parameters(mut self, params: TransportParameters) -> Self {
+        self.transport_parameters = Some(params);
+        self
+    }
 }
 
 /// RFC 9846: `CipherSuite cipher_suites<2..2^16-2>;`

@@ -327,9 +327,20 @@ impl CommonExtensions {
         extra_exts: ServerExtensionsInput,
         config: &ServerConfig,
     ) -> Result<Self, Error> {
+        let ServerExtensionsInput {
+            transport_parameters,
+            alpn: alpn_preference,
+        } = extra_exts;
+
         // ALPN
-        let our_protocols = &config.alpn_protocols;
-        let alpn = match (&hello.protocols, our_protocols.as_slice()) {
+        //
+        // The protocols this connection is allowed to negotiate are exactly those
+        // configured in `ServerConfig::alpn_protocols`; a connection-level policy can
+        // only choose the order in which they are considered, never add to them.
+        // `None` leaves the configured order unchanged.
+        let our_protocols =
+            ordered_alpn_protocols(&config.alpn_protocols, alpn_preference.as_deref());
+        let alpn = match (&hello.protocols, our_protocols.as_ref()) {
             (Some(their_protocols), [_, ..]) => {
                 let selected_protocol = our_protocols
                     .iter()
@@ -341,16 +352,12 @@ impl CommonExtensions {
                     .ok_or(Error::NoApplicationProtocol)?;
                 debug!("Chosen ALPN protocol {selected_protocol:?}");
 
-                AlpnDecision::Selected(SingleProtocolName::new(selected_protocol.to_owned()))
+                AlpnDecision::Selected(SingleProtocolName::new((*selected_protocol).clone()))
             }
             (None, []) => AlpnDecision::Disabled,
             (_, []) => AlpnDecision::NoServerOffer,
             (None, _) => AlpnDecision::NoClientOffer,
         };
-
-        let ServerExtensionsInput {
-            transport_parameters,
-        } = extra_exts;
 
         Ok(Self {
             alpn,
@@ -397,6 +404,44 @@ enum AlpnDecision {
     Selected(SingleProtocolName),
     NoServerOffer,
     NoClientOffer,
+}
+
+/// Order `configured` for selection on one connection, given an optional
+/// connection-level `preference`.
+///
+/// `preference` never widens the set of negotiable protocols: any entry not also
+/// present in `configured` is ignored.  The result contains exactly the entries of
+/// `configured` (each at most once), with the preferred ones moved to the front in
+/// the order given, followed by the remaining configured protocols in their
+/// original order.  With no preference, `configured` is returned unchanged, so the
+/// historical server-order behaviour is preserved.
+fn ordered_alpn_protocols<'a>(
+    configured: &'a [ApplicationProtocol<'static>],
+    preference: Option<&'a [ApplicationProtocol<'static>]>,
+) -> Cow<'a, [ApplicationProtocol<'static>]> {
+    let Some(preference) = preference else {
+        return Cow::Borrowed(configured);
+    };
+
+    let mut ordered = Vec::with_capacity(configured.len());
+    for preferred in preference {
+        if configured.contains(preferred) && !ordered.contains(preferred) {
+            ordered.push(preferred.clone());
+        }
+    }
+
+    if ordered.is_empty() {
+        return Cow::Borrowed(configured);
+    }
+
+    let remaining = configured
+        .iter()
+        .filter(|configured| !ordered.contains(*configured))
+        .cloned()
+        .collect::<Vec<_>>();
+    ordered.extend(remaining);
+
+    Cow::Owned(ordered)
 }
 
 impl From<AlpnDecision> for Option<SingleProtocolName> {

@@ -13,6 +13,7 @@ use crate::conn::{
 };
 #[cfg(doc)]
 use crate::crypto;
+use crate::enums::ApplicationProtocol;
 use crate::error::Error;
 use crate::msgs::ServerExtensionsInput;
 use crate::quic::ServerHandshake as QuicServerHandshake;
@@ -20,10 +21,71 @@ use crate::server::hs::{ExpectClientHello, ReadClientHello, ServerState};
 use crate::sync::Arc;
 use crate::verify::ClientIdentity;
 
+/// Builder for server [`Connection`] values.
+///
+/// Create one with [`ServerConnectionBuilder::new()`], optionally select a
+/// connection-level ALPN preference with
+/// [`with_alpn_preference()`][Self::with_alpn_preference], and finalize it with
+/// [`build()`][Self::build].
+///
+/// The preference only affects this connection: the shared [`ServerConfig`] and any
+/// other connections using it are unchanged.
+pub struct ServerConnectionBuilder {
+    config: Arc<ServerConfig>,
+    alpn_preference: Option<Vec<ApplicationProtocol<'static>>>,
+}
+
+impl ServerConnectionBuilder {
+    /// Begin building a server [`Connection`] using `config`.
+    ///
+    /// `config` controls how we behave in the TLS protocol.
+    pub fn new(config: Arc<ServerConfig>) -> Self {
+        Self {
+            config,
+            alpn_preference: None,
+        }
+    }
+
+    /// Prefer the given ALPN protocols when negotiating this connection.
+    ///
+    /// The protocols are considered most-preferred first, but they do not enlarge the
+    /// set of protocols this connection may negotiate: only protocols that are also in
+    /// [`ServerConfig::alpn_protocols`] and offered by the peer can be selected.
+    /// Protocols in the preference list that are not configured are ignored. Any
+    /// configured protocol not named in the preference list remains selectable, after
+    /// the preferred ones.
+    ///
+    /// With no preference set (the default), the order of
+    /// [`ServerConfig::alpn_protocols`] is used.
+    ///
+    /// An empty preference list is equivalent to not setting one.
+    pub fn with_alpn_preference(mut self, protocols: Vec<ApplicationProtocol<'static>>) -> Self {
+        self.alpn_preference = match protocols.is_empty() {
+            true => None,
+            false => Some(protocols),
+        };
+        self
+    }
+
+    /// Finalize the builder and create the [`Connection`].
+    pub fn build(self) -> Result<Connection<ServerSide, Tcp>, Error> {
+        let Self {
+            config,
+            alpn_preference,
+        } = self;
+        let extra_exts =
+            ServerExtensionsInput::default().with_alpn(alpn_preference.unwrap_or_default());
+        Connection::for_server(config, extra_exts, Tcp)
+    }
+}
+
 impl Connection<ServerSide, Tcp> {
     /// Make a new [`ServerSide`] [`Connection`].
     ///
     /// `config` controls how we behave in the TLS protocol.
+    ///
+    /// To select a different ALPN preference for this connection only, use
+    /// [`ServerConnectionBuilder`] instead.
     pub fn new(config: Arc<ServerConfig>) -> Result<Self, Error> {
         Self::for_server(config, ServerExtensionsInput::default(), Tcp)
     }

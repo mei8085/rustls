@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 use pki_types::PrivateKeyDer;
 use pki_types::{DnsName, FipsStatus, UnixTime};
 
-use super::{ServerSessionKey, handy};
+use super::{ServerConnectionBuilder, ServerSessionKey, handy};
 use crate::builder::{ConfigBuilder, WantsVerifier};
 use crate::common_state::Protocol;
 #[cfg(doc)]
@@ -119,6 +119,14 @@ pub struct ServerConfig {
     /// Protocol names we support, most preferred first.
     ///
     /// If empty we don't do ALPN at all.  This is the default.
+    ///
+    /// These are the only protocols any connection using this configuration may
+    /// negotiate, and the order here is used when a connection does not select its own
+    /// preference.  To change the preference order for a single connection without
+    /// affecting others sharing this configuration, use
+    /// [`ServerConnectionBuilder::with_alpn_preference()`].
+    ///
+    /// [`ServerConnectionBuilder::with_alpn_preference()`]: crate::server::ServerConnectionBuilder::with_alpn_preference
     pub alpn_protocols: Vec<ApplicationProtocol<'static>>,
 
     /// How to verify client certificates.
@@ -304,6 +312,19 @@ impl ServerConfig {
     /// Return the crypto provider used to construct this server configuration.
     pub fn provider(&self) -> &Arc<CryptoProvider> {
         &self.provider
+    }
+
+    /// Create a builder for a server [`Connection`] that uses this configuration.
+    ///
+    /// This is equivalent to [`ServerConnectionBuilder::new()`], but keeps the reference
+    /// to the shared configuration and reads more naturally at the call site.  Use
+    /// [`ServerConnectionBuilder::with_alpn_preference()`] to choose this connection's
+    /// ALPN preference without modifying the shared configuration (which would affect
+    /// every other connection using it).
+    ///
+    /// [`Connection`]: crate::Connection
+    pub fn connection(self: &Arc<Self>) -> ServerConnectionBuilder {
+        ServerConnectionBuilder::new(self.clone())
     }
 
     pub(crate) fn supports_version(&self, v: ProtocolVersion, protocol: Protocol) -> bool {

@@ -13,6 +13,7 @@ use crate::conn::{
 };
 use crate::crypto::cipher::{AeadKey, Iv, Payload};
 use crate::crypto::tls13::{Hkdf, HkdfExpander, Label, OkmBlock};
+use crate::enums::ApplicationProtocol;
 use crate::error::{ApiMisuse, Error, PeerMisbehaved};
 use crate::msgs::{Message, MessagePayload, ServerExtensionsInput, TransportParameters};
 use crate::server::{ServerConfig, ServerSide};
@@ -33,12 +34,28 @@ impl Connection<ServerSide, Quic> {
         version: Version,
         params: Vec<u8>,
     ) -> Result<Self, Error> {
+        Self::new_quic_with_alpn(config, version, &[], params)
+    }
+
+    /// Make a new QUIC server [`Connection`], preferring `alpn_preference` for ALPN.
+    ///
+    /// This is like [`Self::new_quic()`], but the protocols in `alpn_preference` (most
+    /// preferred first) are considered before the remaining entries of
+    /// [`ServerConfig::alpn_protocols`].  The preference applies only to this connection
+    /// and cannot add protocols that are not configured and offered by the peer.  An
+    /// empty slice selects in the configured order.
+    pub fn new_quic_with_alpn(
+        config: Arc<ServerConfig>,
+        version: Version,
+        alpn_preference: &[ApplicationProtocol<'static>],
+        params: Vec<u8>,
+    ) -> Result<Self, Error> {
         check_server_config(&config)?;
-        let exts = ServerExtensionsInput {
-            transport_parameters: Some(match version {
+        let exts = ServerExtensionsInput::default()
+            .with_alpn(alpn_preference.to_vec())
+            .with_transport_parameters(match version {
                 Version::V1 | Version::V2 => TransportParameters::Quic(Payload::new(params)),
-            }),
-        };
+            });
 
         Self::for_server(
             config,
@@ -163,13 +180,35 @@ impl Accepted<Quic> {
         params: Vec<u8>,
         output: &mut Vec<QuicEvent>,
     ) -> Result<ServerHandshake, Error> {
+        self.choose_config_with_alpn(config, &[], params, output)
+    }
+
+    /// Choose a [`ServerConfig`] to progress the handshake, preferring `alpn_preference`
+    /// for this connection's ALPN selection.
+    ///
+    /// This behaves like [`Self::choose_config()`], but the protocols in `alpn_preference`
+    /// (most preferred first) are considered before the remaining entries of
+    /// [`ServerConfig::alpn_protocols`].  The preference is local to this connection and
+    /// cannot add protocols that are not configured and offered by the peer.  An empty
+    /// slice selects in the configured order, exactly like [`Self::choose_config()`].
+    ///
+    /// As with [`Self::choose_config()`], QUIC requires that an application protocol is
+    /// negotiated, so a preference that leaves no mutually supported protocol fails with
+    /// [`Error::NoApplicationProtocol`].
+    pub fn choose_config_with_alpn(
+        self,
+        config: Arc<ServerConfig>,
+        alpn_preference: &[ApplicationProtocol<'static>],
+        params: Vec<u8>,
+        output: &mut Vec<QuicEvent>,
+    ) -> Result<ServerHandshake, Error> {
         check_server_config(&config)?;
 
-        let exts = ServerExtensionsInput {
-            transport_parameters: Some(match self.conn.transport.version {
+        let exts = ServerExtensionsInput::default()
+            .with_alpn(alpn_preference.to_vec())
+            .with_transport_parameters(match self.conn.transport.version {
                 Version::V1 | Version::V2 => TransportParameters::Quic(Payload::new(params)),
-            }),
-        };
+            });
 
         let mut tls = Vec::new();
         let conn = self.partial_choose_config(config, exts, &mut tls)?;

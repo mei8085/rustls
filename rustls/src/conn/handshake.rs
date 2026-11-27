@@ -17,6 +17,7 @@ use super::{
 use crate::client::{ClientSide, ClientState};
 use crate::common_state::{Protocol, maybe_send_fatal_alert};
 use crate::crypto::VerifiedIdentity;
+use crate::enums::ApplicationProtocol;
 use crate::error::Error;
 use crate::msgs::ServerExtensionsInput;
 use crate::quic::{FromConn, Quic, QuicEvent, QuicOutput};
@@ -176,8 +177,27 @@ impl Accepted<Tcp> {
         config: Arc<ServerConfig>,
         tls: &mut Vec<u8>,
     ) -> Result<ServerHandshake, Error> {
+        self.choose_config_with_alpn(config, &[], tls)
+    }
+
+    /// Choose a [`ServerConfig`] to progress the handshake, preferring `alpn_preference`
+    /// for this connection's ALPN selection.
+    ///
+    /// This behaves like [`Self::choose_config()`], but the protocols in `alpn_preference`
+    /// (most preferred first) are considered before the remaining entries of
+    /// [`ServerConfig::alpn_protocols`].  The preference is local to this connection: it
+    /// never modifies `config` or affects other connections using it, and it cannot add
+    /// protocols that are not configured in `config` and offered by the peer.  An empty
+    /// slice selects in the configured order, exactly like [`Self::choose_config()`].
+    pub fn choose_config_with_alpn(
+        self,
+        config: Arc<ServerConfig>,
+        alpn_preference: &[ApplicationProtocol<'static>],
+        tls: &mut Vec<u8>,
+    ) -> Result<ServerHandshake, Error> {
+        let exts = ServerExtensionsInput::default().with_alpn(alpn_preference.to_vec());
         Ok(ServerHandshake::NeedsInput(NeedsInput(
-            self.partial_choose_config(config, ServerExtensionsInput::default(), tls)?,
+            self.partial_choose_config(config, exts, tls)?,
         )))
     }
 }
