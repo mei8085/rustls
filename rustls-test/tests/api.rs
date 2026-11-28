@@ -23,6 +23,8 @@ mod tests_with_ring {
     mod quic;
     #[path = "api/raw_keys.rs"]
     mod raw_keys;
+    #[path = "api/read_close.rs"]
+    mod read_close;
     #[path = "api/resolve.rs"]
     mod resolve;
     #[path = "api/resume.rs"]
@@ -57,6 +59,8 @@ mod tests_with_aws_lc_rs {
     mod quic;
     #[path = "api/raw_keys.rs"]
     mod raw_keys;
+    #[path = "api/read_close.rs"]
+    mod read_close;
     #[path = "api/resolve.rs"]
     mod resolve;
     #[path = "api/resume.rs"]
