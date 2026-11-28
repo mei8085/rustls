@@ -39,6 +39,15 @@ Once you have these two pieces, configuring a server to use them involves, brief
 - passing that resolver to [`ConfigBuilder::with_server_credential_resolver()`][]
   (which sets [`ServerConfig::cert_resolver`][]).
 
+Similarly, a _client_ that holds several identities can pick between them per
+connection: put each [`Credentials`][] into a [`MultipleCredentials`][] resolver,
+which uses the server's `CertificateRequest` (its certificate type, issuer
+hints and accepted signature schemes) to choose the first suitable identity in
+the order they were added.  If none is suitable, the connection proceeds
+without a client certificate.  Pass that resolver to
+[`ConfigBuilder::with_client_credential_resolver()`][].  For a single identity,
+[`SingleCredential`][] remains the simplest choice.
+
 [`KeyProvider`]: crate::crypto::KeyProvider
 [`CryptoProvider`]: crate::crypto::CryptoProvider
 [`SigningKey`]: crate::crypto::SigningKey
@@ -53,6 +62,7 @@ Once you have these two pieces, configuring a server to use them involves, brief
 [`Credentials::new_unchecked()`]: crate::crypto::Credentials::new_unchecked
 [`ServerCredentialResolver`]: crate::server::ServerCredentialResolver
 [`SingleCredential`]: crate::crypto::SingleCredential
+[`MultipleCredentials`]: crate::crypto::MultipleCredentials
 [`ServerNameResolver`]: crate::server::ServerNameResolver
 [`add()`]: crate::server::ServerNameResolver::add
 [`Credentials::signer()`]: crate::crypto::Credentials::signer

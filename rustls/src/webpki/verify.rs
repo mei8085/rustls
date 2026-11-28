@@ -7,7 +7,9 @@ use super::anchors::RootCertStore;
 use super::pki_error;
 use crate::crypto::WebPkiSupportedAlgorithms;
 use crate::error::{ApiMisuse, Error, PeerMisbehaved};
-use crate::verify::{HandshakeSignatureValid, SignatureVerificationInput, SignerPublicKey};
+use crate::verify::{
+    DistinguishedName, HandshakeSignatureValid, SignatureVerificationInput, SignerPublicKey,
+};
 
 /// Verify that the end-entity certificate `cert` is a valid server cert
 /// and chains to at least one of the trust anchors in the `roots` [`RootCertStore`].
@@ -59,6 +61,16 @@ impl ParsedCertificate<'_> {
     /// Get the parsed certificate's SubjectPublicKeyInfo (SPKI)
     pub fn subject_public_key_info(&self) -> SubjectPublicKeyInfoDer<'static> {
         self.0.subject_public_key_info()
+    }
+
+    /// Get the parsed certificate's issuer as a [`DistinguishedName`].
+    ///
+    /// This is the DER-encoded `issuer` field of the certificate (per
+    /// [RFC 5280 A.1]), including the outer `SEQUENCE`.
+    ///
+    /// [RFC 5280 A.1]: https://www.rfc-editor.org/info/rfc5280#appendix-A.1
+    pub fn issuer(&self) -> DistinguishedName {
+        DistinguishedName::in_sequence(self.0.issuer())
     }
 }
 

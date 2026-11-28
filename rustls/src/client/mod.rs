@@ -484,11 +484,11 @@ impl ClientAuthDetails {
         auth_context_tls13: Option<Vec<u8>>,
         compressor: Option<&'static dyn compress::CertCompressor>,
     ) -> Self {
-        let server_hello = CredentialRequest {
+        let server_hello = CredentialRequest::new(
             negotiated_type,
-            root_hint_subjects: root_hint_subjects.unwrap_or_default(),
+            root_hint_subjects.unwrap_or_default(),
             signature_schemes,
-        };
+        );
 
         if let Some(credentials) = resolver.resolve(&server_hello) {
             debug!("Attempting client auth");

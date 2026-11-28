@@ -45,6 +45,9 @@ use crate::{ClientConfig, ServerConfig};
 /// - [`ConfigBuilder::with_client_auth_cert`] - to always send a specific certificate
 /// - [`ConfigBuilder::with_client_credential_resolver`] - to send a certificate chosen dynamically
 ///
+/// A [`crate::crypto::MultipleCredentials`] resolver can be used with the last of these to
+/// choose between several identities, per connection, according to what each server asks for.
+///
 /// For example:
 ///
 /// ```ignore

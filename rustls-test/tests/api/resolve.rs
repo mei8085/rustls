@@ -8,19 +8,23 @@ use std::sync::Arc;
 
 use pki_types::{CertificateDer, DnsName};
 use rustls::client::{ClientCredentialResolver, CredentialRequest};
-use rustls::crypto::{CipherSuite, Credentials, Identity, SelectedCredential, SignatureScheme};
+use rustls::crypto::{
+    CipherSuite, Credentials, CryptoProvider, Identity, MultipleCredentials, SelectedCredential,
+    SignatureScheme,
+};
 use rustls::enums::{ApplicationProtocol, CertificateType, ProtocolVersion};
 use rustls::error::{CertificateError, Error, PeerMisbehaved};
 use rustls::server::{ClientHello, ServerCredentialResolver, ServerNameResolver};
 use rustls::{
-    ClientConfig, Connection, DistinguishedName, ServerConfig, SupportedCipherSuite, VecInput,
+    ClientConfig, Connection, DistinguishedName, RootCertStore, ServerConfig, SupportedCipherSuite,
+    VecInput,
 };
 use rustls_test::{
-    ClientConfigExt, ErrorFromPeer, HandshakeBuffers, KeyType, MultiTest, ServerCheckCertResolve,
-    certificate_error_expecting_name, make_client_config, make_pair_for_arc_configs,
-    make_pair_for_configs, make_server_config, make_server_config_with_client_verifier,
-    make_server_config_with_mandatory_client_auth, provider_with_one_suite, server_name, transfer,
-    webpki_client_verifier_builder,
+    ClientConfigExt, ErrorFromPeer, HandshakeBuffers, KeyType, MockClientVerifier, MultiTest,
+    ServerCheckCertResolve, certificate_error_expecting_name, make_client_config,
+    make_pair_for_arc_configs, make_pair_for_configs, make_server_config,
+    make_server_config_with_client_verifier, make_server_config_with_mandatory_client_auth,
+    provider_with_one_suite, server_name, transfer, webpki_client_verifier_builder,
 };
 
 use super::{provider, provider_is_aws_lc_rs};
@@ -603,5 +607,351 @@ fn sni_resolver_rejects_bad_certs() {
             DnsName::try_from("localhost").unwrap(),
             Credentials::new_unchecked(bad_chain, kt.load_key(&provider::DEFAULT_PROVIDER))
         )
+    );
+}
+
+// --- Multiple client identities -------------------------------------------
+
+/// Credentials for `kt`'s client certificate.
+fn client_credentials(kt: KeyType, provider: &CryptoProvider) -> Credentials {
+    Credentials::new(kt.client_identity(), kt.load_client_key(provider)).unwrap()
+}
+
+/// A server which requires client auth, trusting only `kt`'s CA, for `version`.
+fn mandatory_client_auth_server(kt: KeyType, version: ProtocolVersion) -> Arc<ServerConfig> {
+    Arc::new(make_server_config_with_mandatory_client_auth(
+        kt,
+        &provider_for(version),
+    ))
+}
+
+/// The single-version provider used to force a particular protocol version.
+fn provider_for(version: ProtocolVersion) -> CryptoProvider {
+    match version {
+        ProtocolVersion::TLSv1_3 => provider::DEFAULT_TLS13_PROVIDER,
+        _ => provider::DEFAULT_TLS12_PROVIDER,
+    }
+}
+
+/// Handshake `client_config` against `server_config`, returning the server's
+/// view of the authenticated client identity.
+fn handshake_identity(
+    client_config: Arc<ClientConfig>,
+    server_config: Arc<ServerConfig>,
+) -> Result<Identity<'static>, ErrorFromPeer> {
+    let (mut client, mut server, mut buf) =
+        make_pair_for_arc_configs(&client_config, &server_config);
+    buf.handshake_until_error(&mut client, &mut server)?;
+    Ok(server
+        .peer_identity()
+        .expect("client authenticated")
+        .identity()
+        .clone())
+}
+
+fn multiple_credentials(
+    credentials: impl IntoIterator<Item = Credentials>,
+) -> Arc<MultipleCredentials> {
+    Arc::new(credentials.into_iter().collect())
+}
+
+fn client_config_with(
+    provider: &CryptoProvider,
+    root_key_types: &[KeyType],
+    resolver: Arc<MultipleCredentials>,
+) -> Arc<ClientConfig> {
+    let mut root_store = RootCertStore::empty();
+    for key_type in root_key_types {
+        root_store
+            .add(key_type.ca_cert().to_owned())
+            .unwrap();
+    }
+
+    Arc::new(
+        ClientConfig::builder(provider.clone().into())
+            .with_root_certificates(root_store)
+            .with_client_credential_resolver(resolver)
+            .unwrap(),
+    )
+}
+
+#[test]
+fn multiple_credentials_prefers_first_matching_identity() {
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let provider = provider_for(version);
+
+        // A server which accepts any client certificate (the mock verifier
+        // does not check roots), so both candidate identities are usable.  It
+        // sends no issuer hints, so neither identity is filtered out by them.
+        let mut verifier = MockClientVerifier::new(|| Ok(()), KeyType::Rsa2048, &provider);
+        verifier.subjects = Arc::from([]);
+        let server_config = Arc::new(
+            ServerConfig::builder(provider.clone().into())
+                .with_client_cert_verifier(Arc::new(verifier))
+                .with_single_cert(KeyType::Rsa2048.identity(), KeyType::Rsa2048.key())
+                .unwrap(),
+        );
+
+        for (first, second) in [
+            (KeyType::Rsa2048, KeyType::EcdsaP256),
+            (KeyType::EcdsaP256, KeyType::Rsa2048),
+        ] {
+            let resolver = multiple_credentials([
+                client_credentials(first, &provider),
+                client_credentials(second, &provider),
+            ]);
+            let client_config =
+                client_config_with(&provider, &[KeyType::Rsa2048, KeyType::EcdsaP256], resolver);
+
+            let used = handshake_identity(client_config, server_config.clone()).unwrap();
+            assert_eq!(used, *first.client_identity());
+        }
+    }
+}
+
+#[test]
+fn multiple_credentials_skips_identity_with_unacceptable_issuer() {
+    let provider = provider::DEFAULT_PROVIDER;
+
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        // The server trusts only `rsa-2048`'s CA and hints its subject.  The
+        // preferred identity is issued by a different CA, so it must be
+        // skipped in favour of the matching one.
+        let server_key_type = KeyType::Rsa2048;
+        let resolver = multiple_credentials([
+            client_credentials(KeyType::Ed25519, &provider),
+            client_credentials(server_key_type, &provider),
+        ]);
+
+        let client_config = client_config_with(&provider, &[server_key_type], resolver);
+        let server_config = mandatory_client_auth_server(server_key_type, version);
+        let used = handshake_identity(client_config, server_config).unwrap();
+        assert_eq!(used, *server_key_type.client_identity());
+    }
+}
+
+#[test]
+fn multiple_credentials_with_no_matching_identity_sends_nothing() {
+    let provider = provider::DEFAULT_PROVIDER;
+
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        // The server trusts only `rsa-2048`'s CA; the client only has an
+        // `eddsa` identity.  Selection must not relax the issuer hints, so the
+        // handshake proceeds without a client certificate and the server --
+        // requiring auth -- rejects it with the usual error.
+        let server_key_type = KeyType::Rsa2048;
+        let resolver = multiple_credentials([client_credentials(KeyType::Ed25519, &provider)]);
+
+        let client_config = client_config_with(&provider, &[server_key_type], resolver);
+        let server_config = mandatory_client_auth_server(server_key_type, version);
+        assert_eq!(
+            handshake_identity(client_config, server_config),
+            Err(ErrorFromPeer::Server(Error::PeerMisbehaved(
+                PeerMisbehaved::NoCertificatesPresented
+            )))
+        );
+    }
+}
+
+#[test]
+fn multiple_credentials_with_no_hints_uses_first_identity() {
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let provider = provider_for(version);
+
+        // A server which accepts any client certificate signed by `rsa-2048`'s
+        // CA, but sends no `certificate_authorities` hints.  An empty hint list
+        // means "send whatever you have", so the preferred identity is used.
+        let server_key_type = KeyType::Rsa2048;
+        let server_config = Arc::new(make_server_config_with_client_verifier(
+            server_key_type,
+            webpki_client_verifier_builder(server_key_type.client_root_store(), &provider)
+                .clear_root_hint_subjects(),
+            &provider,
+        ));
+
+        let resolver = multiple_credentials([client_credentials(server_key_type, &provider)]);
+        let client_config = client_config_with(&provider, &[server_key_type], resolver);
+
+        let used = handshake_identity(client_config, server_config).unwrap();
+        assert_eq!(used, *server_key_type.client_identity());
+    }
+}
+
+#[test]
+fn multiple_credentials_selects_per_connection() {
+    let provider = provider::DEFAULT_PROVIDER;
+
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        // A single configuration holding two identities...
+        let client_config = client_config_with(
+            &provider,
+            &[KeyType::Rsa2048, KeyType::EcdsaP256],
+            multiple_credentials([
+                client_credentials(KeyType::Rsa2048, &provider),
+                client_credentials(KeyType::EcdsaP256, &provider),
+            ]),
+        );
+
+        // ...connects to a server that wants RSA-issued certs, then to one
+        // that wants ECDSA-issued certs.  Each connection picks its own.
+        let used_rsa = handshake_identity(
+            client_config.clone(),
+            mandatory_client_auth_server(KeyType::Rsa2048, version),
+        )
+        .unwrap();
+        assert_eq!(used_rsa, *KeyType::Rsa2048.client_identity());
+
+        let used_ecdsa = handshake_identity(
+            client_config,
+            mandatory_client_auth_server(KeyType::EcdsaP256, version),
+        )
+        .unwrap();
+        assert_eq!(used_ecdsa, *KeyType::EcdsaP256.client_identity());
+    }
+}
+
+#[test]
+fn multiple_credentials_parallel_connections_keep_their_own_selection() {
+    let provider = provider::DEFAULT_PROVIDER;
+
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let client_config = client_config_with(
+            &provider,
+            &[KeyType::Rsa2048, KeyType::EcdsaP256],
+            multiple_credentials([
+                client_credentials(KeyType::Rsa2048, &provider),
+                client_credentials(KeyType::EcdsaP256, &provider),
+            ]),
+        );
+
+        // Start both connections before either has completed its handshake.
+        let rsa_server = mandatory_client_auth_server(KeyType::Rsa2048, version);
+        let ecdsa_server = mandatory_client_auth_server(KeyType::EcdsaP256, version);
+        let (mut rsa_client, mut rsa_server, mut rsa_buf) =
+            make_pair_for_arc_configs(&client_config, &rsa_server);
+        let (mut ecdsa_client, mut ecdsa_server, mut ecdsa_buf) =
+            make_pair_for_arc_configs(&client_config, &ecdsa_server);
+
+        // Interleave the handshakes: alternate which connection makes progress.
+        loop {
+            let rsa_done = !rsa_client.is_handshaking() && !rsa_server.is_handshaking();
+            let ecdsa_done = !ecdsa_client.is_handshaking() && !ecdsa_server.is_handshaking();
+            if rsa_done && ecdsa_done {
+                break;
+            }
+
+            if !rsa_done {
+                rsa_buf
+                    .handshake_until_error(&mut rsa_client, &mut rsa_server)
+                    .unwrap();
+            }
+            if !ecdsa_done {
+                ecdsa_buf
+                    .handshake_until_error(&mut ecdsa_client, &mut ecdsa_server)
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(
+            rsa_server
+                .peer_identity()
+                .unwrap()
+                .identity(),
+            &*KeyType::Rsa2048.client_identity()
+        );
+        assert_eq!(
+            ecdsa_server
+                .peer_identity()
+                .unwrap()
+                .identity(),
+            &*KeyType::EcdsaP256.client_identity()
+        );
+    }
+}
+
+#[test]
+fn multiple_credentials_skips_identity_whose_key_cannot_meet_the_signature_schemes() {
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let provider = provider_for(version);
+
+        // A server that requires client auth and accepts only ED25519
+        // signatures.  The preferred identity is an RSA certificate, whose key
+        // cannot produce an ED25519 signature; only the second (Ed25519)
+        // identity can, so it is chosen even though it is listed later.
+        let server_key_type = KeyType::Rsa2048;
+        let mut verifier = MockClientVerifier::new(|| Ok(()), server_key_type, &provider);
+        verifier.offered_schemes = Some(vec![SignatureScheme::ED25519]);
+        // Send no issuer hints, so that only the signature schemes decide which
+        // identity can be used.
+        verifier.subjects = Arc::from([]);
+        let server_config = Arc::new(
+            ServerConfig::builder(provider.clone().into())
+                .with_client_cert_verifier(Arc::new(verifier))
+                .with_single_cert(server_key_type.identity(), server_key_type.key())
+                .unwrap(),
+        );
+
+        let resolver = multiple_credentials([
+            client_credentials(KeyType::Rsa2048, &provider),
+            client_credentials(KeyType::Ed25519, &provider),
+        ]);
+        let client_config =
+            client_config_with(&provider, &[KeyType::Rsa2048, KeyType::Ed25519], resolver);
+
+        let used = handshake_identity(client_config, server_config).unwrap();
+        assert_eq!(used, *KeyType::Ed25519.client_identity());
+    }
+}
+
+#[test]
+fn multiple_credentials_empty_sends_nothing() {
+    let provider = provider::DEFAULT_PROVIDER;
+
+    // An empty resolver offers no certificate types, and so does not even
+    // enable client auth in the transcript; connecting to a server that
+    // requires client auth fails the same way as `with_no_client_auth()`.
+    let resolver = Arc::new(MultipleCredentials::new());
+    assert!(
+        resolver
+            .supported_certificate_types()
+            .is_empty()
+    );
+
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let client_config = client_config_with(&provider, &[KeyType::Rsa2048], resolver.clone());
+
+        let server_config = mandatory_client_auth_server(KeyType::Rsa2048, version);
+        assert_eq!(
+            handshake_identity(client_config, server_config),
+            Err(ErrorFromPeer::Server(Error::PeerMisbehaved(
+                PeerMisbehaved::NoCertificatesPresented
+            )))
+        );
+    }
+}
+
+#[test]
+fn multiple_credentials_supported_certificate_types_are_the_union() {
+    let provider = provider::DEFAULT_PROVIDER;
+
+    let x509 = client_credentials(KeyType::Rsa2048, &provider);
+    let raw_public_key = Credentials::new_unchecked(
+        Arc::new(Identity::RawPublicKey(KeyType::EcdsaP256.client_spki())),
+        KeyType::EcdsaP256.load_client_key(&provider),
+    );
+
+    let mut resolver = MultipleCredentials::new();
+    assert_eq!(resolver.supported_certificate_types(), &[]);
+
+    resolver.add(x509);
+    assert_eq!(
+        resolver.supported_certificate_types(),
+        &[CertificateType::X509]
+    );
+
+    resolver.add(raw_public_key);
+    assert_eq!(
+        resolver.supported_certificate_types(),
+        &[CertificateType::X509, CertificateType::RawPublicKey]
     );
 }

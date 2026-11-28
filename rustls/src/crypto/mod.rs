@@ -54,8 +54,8 @@ pub(crate) use test_provider::{TEST_PROVIDER, TLS13_TEST_SUITE};
 // Message signing interfaces.
 mod signer;
 pub use signer::{
-    CertificateIdentity, Credentials, Identity, InconsistentKeys, SelectedCredential, Signer,
-    SigningKey, SingleCredential, VerifiedIdentity, public_key_to_spki,
+    CertificateIdentity, Credentials, Identity, InconsistentKeys, MultipleCredentials,
+    SelectedCredential, Signer, SigningKey, SingleCredential, VerifiedIdentity, public_key_to_spki,
 };
 
 pub use crate::suites::CipherSuiteCommon;

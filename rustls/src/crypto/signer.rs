@@ -17,6 +17,7 @@ use crate::error::{ApiMisuse, Error, InvalidMessage, PeerIncompatible};
 use crate::msgs::{Codec, Reader};
 use crate::server::{ClientHello, ServerCredentialResolver};
 use crate::sync::Arc;
+use crate::verify::DistinguishedName;
 pub use crate::verify::VerifiedIdentity;
 #[cfg(feature = "webpki")]
 use crate::webpki::ParsedCertificate;
@@ -81,6 +82,237 @@ impl ServerCredentialResolver for SingleCredential {
 
     fn supported_certificate_types(&self) -> &'static [CertificateType] {
         self.types
+    }
+}
+
+/// Certificate resolver which chooses from multiple client identities.
+///
+/// Identities are stored in the order they were added, which is the
+/// application's order of preference.  When the server requests client
+/// authentication, the first identity which satisfies all of the following is
+/// used for that connection:
+///
+/// - it has the [`CertificateType`] the server negotiated,
+/// - if the server sent [`certificate_authorities`][] hints, it is issued by
+///   (or chains to) one of the authorities named in those hints,
+/// - its private key can produce a [`SignatureScheme`] the server accepts.
+///
+/// The certificate chain (or raw public key) sent in the `Certificate` message
+/// and the signature in the `CertificateVerify` message always come from the
+/// same identity.
+///
+/// If no identity satisfies the request, the handshake continues without any
+/// client authentication, exactly as [`ClientCredentialResolver::resolve()`]
+/// returning `None` does.  Nothing here relaxes the server's own
+/// authentication requirements.
+///
+/// The selection is made afresh for each connection and depends only on the
+/// server's request, so connections made in parallel from one configuration can
+/// each use a different identity.
+///
+/// For use with [`ConfigBuilder::with_client_credential_resolver()`].
+///
+/// # Example
+///
+/// ```ignore
+/// # use std::sync::Arc;
+/// # use rustls::ClientConfig;
+/// # use rustls::crypto::{Credentials, MultipleCredentials};
+/// # use rustls::crypto::TEST_PROVIDER as DEFAULT_PROVIDER;
+/// # fn load(provider: &rustls::crypto::CryptoProvider) -> (Credentials, Credentials) {
+/// #     todo!()
+/// # }
+/// # let provider = &DEFAULT_PROVIDER;
+/// # let root_certs = rustls::RootCertStore::empty();
+/// let (preferred, fallback) = load(provider);
+/// let mut credentials = MultipleCredentials::new();
+/// credentials.add(preferred);
+/// credentials.add(fallback);
+/// ClientConfig::builder(Arc::new(provider.clone()))
+///     .with_root_certificates(root_certs)
+///     .with_client_credential_resolver(Arc::new(credentials))
+///     .unwrap();
+/// ```
+///
+/// [`certificate_authorities`]: https://www.rfc-editor.org/info/rfc9846#section-4.3.4
+/// [`ConfigBuilder::with_client_credential_resolver()`]: crate::ConfigBuilder::with_client_credential_resolver
+#[derive(Debug, Default)]
+pub struct MultipleCredentials {
+    /// Candidate identities, most-preferred first.
+    credentials: Vec<ClientCredential>,
+
+    /// Union of the certificate types of `credentials`.
+    types: &'static [CertificateType],
+}
+
+impl MultipleCredentials {
+    /// Make a new and empty (i.e., containing no identities) resolver.
+    pub fn new() -> Self {
+        Self {
+            credentials: Vec::new(),
+            types: &[],
+        }
+    }
+
+    /// Add a candidate identity, after any already added.
+    ///
+    /// This is a lower preference than any identity added earlier.
+    pub fn add(&mut self, credentials: Credentials) -> &mut Self {
+        self.credentials
+            .push(ClientCredential::new(credentials));
+        self.types = supported_types(&self.credentials);
+        self
+    }
+}
+
+impl FromIterator<Credentials> for MultipleCredentials {
+    fn from_iter<T: IntoIterator<Item = Credentials>>(iter: T) -> Self {
+        iter.into_iter()
+            .fold(Self::new(), |mut acc, credentials| {
+                acc.add(credentials);
+                acc
+            })
+    }
+}
+
+impl Extend<Credentials> for MultipleCredentials {
+    fn extend<T: IntoIterator<Item = Credentials>>(&mut self, iter: T) {
+        for credentials in iter {
+            self.add(credentials);
+        }
+    }
+}
+
+impl ClientCredentialResolver for MultipleCredentials {
+    fn resolve(&self, request: &CredentialRequest<'_>) -> Option<SelectedCredential> {
+        for credential in &self.credentials {
+            if !credential.is_usable_for(request.negotiated_type(), request.root_hint_subjects()) {
+                continue;
+            }
+
+            if let Some(selected) = credential
+                .credentials
+                .signer(request.signature_schemes())
+            {
+                return Some(selected);
+            }
+        }
+
+        None
+    }
+
+    fn supported_certificate_types(&self) -> &'static [CertificateType] {
+        self.types
+    }
+
+    fn hash_config(&self, h: &mut dyn Hasher) {
+        self.credentials
+            .len()
+            .hash(&mut DynHasher(h));
+        for credential in &self.credentials {
+            credential
+                .credentials
+                .hash(&mut DynHasher(h));
+        }
+    }
+}
+
+/// One candidate identity in a [`MultipleCredentials`].
+#[derive(Debug)]
+struct ClientCredential {
+    credentials: Credentials,
+
+    /// Distinguished names of certificate authorities which could have issued
+    /// (some certificate in) `credentials.identity`.
+    ///
+    /// Empty for raw public keys, and (with the `webpki` feature disabled) for
+    /// X.509 identities too.
+    issuer_names: Vec<DistinguishedName>,
+}
+
+impl ClientCredential {
+    fn new(credentials: Credentials) -> Self {
+        Self {
+            issuer_names: issuer_names(&credentials.identity),
+            credentials,
+        }
+    }
+
+    fn is_usable_for(
+        &self,
+        negotiated_type: CertificateType,
+        root_hint_subjects: &[DistinguishedName],
+    ) -> bool {
+        match (&*self.credentials.identity, negotiated_type) {
+            (Identity::X509(_), CertificateType::X509) => {
+                // An empty hint list means "send whatever certificate you have".
+                root_hint_subjects.is_empty()
+                    || self
+                        .issuer_names
+                        .iter()
+                        .any(|name| root_hint_subjects.contains(name))
+            }
+            // Raw public keys have no notion of an issuing authority, so
+            // certificate authority hints do not apply to them.
+            (Identity::RawPublicKey(_), CertificateType::RawPublicKey) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Collect the `issuer` names of every certificate in `identity`.
+///
+/// Together these are the certificate authorities which can vouch for (some
+/// prefix of) the chain, and therefore the distinguished names a server is
+/// likely to hint in a `certificate_authorities` extension.
+fn issuer_names(identity: &Identity<'_>) -> Vec<DistinguishedName> {
+    let Identity::X509(x509) = identity else {
+        return Vec::new();
+    };
+
+    #[cfg(feature = "webpki")]
+    {
+        let mut names = Vec::new();
+        for cert in iter::once(&x509.end_entity).chain(x509.intermediates.iter()) {
+            let Ok(parsed) = ParsedCertificate::try_from(cert) else {
+                // A certificate we cannot parse cannot be matched against the
+                // server's hints; it remains usable when no hints are sent.
+                continue;
+            };
+            let issuer = parsed.issuer();
+            if !names.contains(&issuer) {
+                names.push(issuer);
+            }
+        }
+        names
+    }
+
+    #[cfg(not(feature = "webpki"))]
+    {
+        let _ = x509;
+        Vec::new()
+    }
+}
+
+fn supported_types(credentials: &[ClientCredential]) -> &'static [CertificateType] {
+    const X509_ONLY: &[CertificateType] = &[CertificateType::X509];
+    const RAW_PUBLIC_KEY_ONLY: &[CertificateType] = &[CertificateType::RawPublicKey];
+    const BOTH: &[CertificateType] = &[CertificateType::X509, CertificateType::RawPublicKey];
+
+    let mut has_x509 = false;
+    let mut has_raw_public_key = false;
+    for credential in credentials {
+        match &*credential.credentials.identity {
+            Identity::X509(_) => has_x509 = true,
+            Identity::RawPublicKey(_) => has_raw_public_key = true,
+        }
+    }
+
+    match (has_x509, has_raw_public_key) {
+        (true, true) => BOTH,
+        (true, false) => X509_ONLY,
+        (false, true) => RAW_PUBLIC_KEY_ONLY,
+        (false, false) => &[],
     }
 }
 
@@ -485,4 +717,177 @@ pub enum InconsistentKeys {
     ///
     /// [`SigningKey`]: crate::crypto::SigningKey
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use pki_types::pem::PemObject;
+
+    use super::*;
+    use crate::crypto::test_provider::TEST_PROVIDER;
+    use crate::enums::CertificateType;
+
+    fn test_credentials(identity: &[u8]) -> Credentials {
+        Credentials::new_unchecked(
+            Arc::from(
+                Identity::from_cert_chain(vec![CertificateDer::from(identity.to_vec())]).unwrap(),
+            ),
+            TEST_PROVIDER
+                .key_provider
+                .load_private_key(PrivateKeyDer::Pkcs8(pki_types::PrivatePkcs8KeyDer::from(
+                    vec![0u8],
+                )))
+                .unwrap(),
+        )
+    }
+
+    fn request<'a>(
+        root_hint_subjects: &'a [DistinguishedName],
+        signature_schemes: &'a [SignatureScheme],
+    ) -> CredentialRequest<'a> {
+        CredentialRequest::new(CertificateType::X509, root_hint_subjects, signature_schemes)
+    }
+
+    #[test]
+    fn multiple_credentials_empty_resolves_to_none() {
+        let resolver = MultipleCredentials::new();
+        assert!(
+            resolver
+                .supported_certificate_types()
+                .is_empty()
+        );
+        assert!(
+            resolver
+                .resolve(&request(&[], &[SignatureScheme::ECDSA_NISTP256_SHA256]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn multiple_credentials_with_empty_hints_sends_first_identity() {
+        let mut resolver = MultipleCredentials::new();
+        resolver.add(test_credentials(b"first"));
+        resolver.add(test_credentials(b"second"));
+
+        assert_eq!(
+            resolver.supported_certificate_types(),
+            &[CertificateType::X509]
+        );
+
+        // With no hints, the first identity is chosen (the test provider's
+        // signing key accepts any requested scheme).
+        let selected = resolver
+            .resolve(&request(&[], &[SignatureScheme::ECDSA_NISTP256_SHA256]))
+            .expect("first identity is usable");
+        assert_eq!(
+            selected.identity,
+            test_credentials(b"first").identity,
+            "expected the first identity to be selected"
+        );
+    }
+
+    #[test]
+    fn multiple_credentials_without_any_matching_hint_resolves_to_none() {
+        // The dummy test certificate does not parse as X.509, so no issuer
+        // names are known for it.  A non-empty hint list therefore cannot match.
+        let mut resolver = MultipleCredentials::new();
+        resolver.add(test_credentials(b"unparseable"));
+
+        let hints = [DistinguishedName::in_sequence(b"some-ca")];
+        assert!(
+            resolver
+                .resolve(&request(&hints, &[SignatureScheme::ECDSA_NISTP256_SHA256]))
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "webpki")]
+    #[test]
+    fn issuer_names_are_taken_from_each_certificate_in_the_chain() {
+        // `client.fullchain` is: client cert, intermediate, root.
+        let names = issuer_names(&client_fullchain_identity());
+
+        // The full chain is walked, not just the leaf: the root CA (issuer of
+        // the intermediate) is among the names, which it would not be if only
+        // the client certificate's own issuer (the intermediate) were used.
+        assert!(
+            names.contains(&issuer_name(CA_CERT)),
+            "expected the root CA name (issuer of the intermediate) in {names:?}"
+        );
+        assert!(
+            names.contains(&issuer_name(CLIENT_CERT)),
+            "expected the intermediate name in {names:?}"
+        );
+        assert!(
+            !names.contains(&issuer_name(ECDSA_CA_CERT)),
+            "an unrelated CA must not appear in {names:?}"
+        );
+    }
+
+    #[cfg(feature = "webpki")]
+    #[test]
+    fn multiple_credentials_matches_a_hinted_issuer() {
+        let mut resolver = MultipleCredentials::new();
+        resolver.add(Credentials::new_unchecked(
+            Arc::from(client_fullchain_identity()),
+            TEST_PROVIDER
+                .key_provider
+                .load_private_key(PrivateKeyDer::Pkcs8(pki_types::PrivatePkcs8KeyDer::from(
+                    vec![0u8],
+                )))
+                .unwrap(),
+        ));
+        let schemes = [SignatureScheme::ECDSA_NISTP256_SHA256];
+
+        // A hint naming the root CA matches: it issued the intermediate in
+        // the presented chain.
+        let root_hint = [issuer_name(CA_CERT)];
+        assert!(
+            resolver
+                .resolve(&request(&root_hint, &schemes))
+                .is_some(),
+            "the identity chains to the hinted authority"
+        );
+
+        // A hint naming an unrelated authority does not match.
+        let unrelated_hint = [issuer_name(ECDSA_CA_CERT)];
+        assert!(
+            resolver
+                .resolve(&request(&unrelated_hint, &schemes))
+                .is_none(),
+            "the identity does not chain to the hinted authority"
+        );
+    }
+
+    #[cfg(feature = "webpki")]
+    const CLIENT_CERT: &[u8] = include_bytes!("../../../test-ca/rsa-2048/client.cert");
+    #[cfg(feature = "webpki")]
+    const CA_CERT: &[u8] = include_bytes!("../../../test-ca/rsa-2048/ca.cert");
+    #[cfg(feature = "webpki")]
+    const ECDSA_CA_CERT: &[u8] = include_bytes!("../../../test-ca/ecdsa-p256/ca.cert");
+
+    #[cfg(feature = "webpki")]
+    fn client_fullchain_identity() -> Identity<'static> {
+        const FULLCHAIN: &[u8] = include_bytes!("../../../test-ca/rsa-2048/client.fullchain");
+        Identity::from_cert_chain(
+            CertificateDer::pem_slice_iter(FULLCHAIN)
+                .map(|cert| cert.unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// The name that `cert` is issued by.
+    #[cfg(feature = "webpki")]
+    fn issuer_name(cert: &[u8]) -> DistinguishedName {
+        let der = CertificateDer::pem_slice_iter(cert)
+            .next()
+            .unwrap()
+            .unwrap();
+        ParsedCertificate::try_from(&der)
+            .unwrap()
+            .issuer()
+    }
 }

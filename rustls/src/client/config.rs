@@ -434,6 +434,20 @@ pub struct CredentialRequest<'a> {
     pub(super) signature_schemes: &'a [SignatureScheme],
 }
 
+impl<'a> CredentialRequest<'a> {
+    pub(crate) fn new(
+        negotiated_type: CertificateType,
+        root_hint_subjects: &'a [DistinguishedName],
+        signature_schemes: &'a [SignatureScheme],
+    ) -> Self {
+        Self {
+            negotiated_type,
+            root_hint_subjects,
+            signature_schemes,
+        }
+    }
+}
+
 impl CredentialRequest<'_> {
     /// List of certificate authority subject distinguished names provided by the server.
     ///

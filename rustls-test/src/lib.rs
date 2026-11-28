@@ -359,6 +359,13 @@ impl KeyType {
             .expect("valid key")
     }
 
+    pub fn load_client_key(&self, provider: &CryptoProvider) -> Box<dyn SigningKey> {
+        provider
+            .key_provider
+            .load_private_key(self.client_key())
+            .expect("valid key")
+    }
+
     pub fn key(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from_pem_slice(self.bytes_for("end.key"))
             .unwrap()
