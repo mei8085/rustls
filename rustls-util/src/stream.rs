@@ -40,6 +40,12 @@ pub struct Stream<'a, S: SideData, T: 'a + Read + Write + ?Sized> {
     /// [`ErrorKind::WouldBlock`] if nothing can be buffered. `output` may exceed the limit by the
     /// encryption overhead of the final record.
     ///
+    /// A transport that blocks while pending ciphertext is being flushed does not, on its own,
+    /// make `write()` fail: as long as there is still room under the limit, the application's
+    /// bytes are accepted and encrypted into authenticated records queued behind the not-yet-sent
+    /// ciphertext. The reported write length therefore always counts accepted plaintext, and a
+    /// later call (once the transport recovers) delivers it in the original order.
+    ///
     /// Defaults to 64KB.
     pub limit: usize,
 }
@@ -92,6 +98,48 @@ where
         }
 
         Ok(())
+    }
+
+    /// Make whatever progress is possible before accepting application data.
+    ///
+    /// This is like [`Self::complete_prior_io()`], but a transport that has
+    /// merely blocked on writing is not treated as a failure: the pending
+    /// ciphertext stays queued (in order) in `output` and the new plaintext is
+    /// appended behind it, so the caller still learns how much was accepted and
+    /// can retry the remainder later. Everything else — a fatal error, an
+    /// incomplete handshake, or received plaintext the application has not
+    /// drained yet — is propagated, so that only the read path can make
+    /// progress in those states.
+    fn prepare_write(&mut self) -> Result<()> {
+        match self.complete_prior_io() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock
+                    && !self.conn.is_handshaking()
+                    && self.received_plaintext.is_empty() =>
+            {
+                // The transport is blocked but recoverable, and we are not
+                // withholding received plaintext: accept into `output` and let
+                // a later call drain the now-longer queue.
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// How many bytes of application data may be accepted into `output` now.
+    ///
+    /// This is the room left under [`Self::limit`], capped at `want`.  The
+    /// result is zero when the buffered ciphertext has already reached the
+    /// limit, which is how callers distinguish a full output buffer from a
+    /// merely blocked transport (the latter is absorbed by
+    /// [`Self::prepare_write()`] and still has room here).
+    fn write_available(&self, want: usize) -> usize {
+        Ord::min(
+            want,
+            self.limit
+                .saturating_sub(self.output.len()),
+        )
     }
 
     fn prepare_read(&mut self) -> Result<()> {
@@ -184,16 +232,12 @@ where
     T: 'a + Read + Write,
 {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.complete_prior_io()?;
+        self.prepare_write()?;
         if self.conn.is_handshaking() {
             return Err(ErrorKind::WouldBlock.into());
         }
 
-        let len = Ord::min(
-            buf.len(),
-            self.limit
-                .saturating_sub(self.output.len()),
-        );
+        let len = self.write_available(buf.len());
         if len == 0 && !buf.is_empty() {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -217,14 +261,12 @@ where
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
-        self.complete_prior_io()?;
+        self.prepare_write()?;
         if self.conn.is_handshaking() {
             return Err(ErrorKind::WouldBlock.into());
         }
 
-        let mut available = self
-            .limit
-            .saturating_sub(self.output.len());
+        let mut available = self.write_available(usize::MAX);
         let mut len = 0;
         let mut slices = Vec::with_capacity(bufs.len());
         for buf in bufs {
@@ -315,6 +357,12 @@ pub struct StreamOwned<S: SideData, T: Read + Write + Sized> {
     /// fits under the limit and returns the resulting short write count, or fails with
     /// [`ErrorKind::WouldBlock`] if nothing can be buffered. `output` may exceed the limit by the
     /// encryption overhead of the final record.
+    ///
+    /// A transport that blocks while pending ciphertext is being flushed does not, on its own,
+    /// make `write()` fail: as long as there is still room under the limit, the application's
+    /// bytes are accepted and encrypted into authenticated records queued behind the not-yet-sent
+    /// ciphertext. The reported write length therefore always counts accepted plaintext, and a
+    /// later call (once the transport recovers) delivers it in the original order.
     ///
     /// Defaults to 64KB.
     pub limit: usize,
@@ -409,6 +457,10 @@ where
 {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.as_stream().write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        self.as_stream().write_vectored(bufs)
     }
 
     fn flush(&mut self) -> Result<()> {

@@ -1210,6 +1210,198 @@ fn stream_write_vectored_respects_output_limit() {
 }
 
 #[test]
+fn stream_write_vectored_delegates_for_owned_stream() {
+    test_stream_write_vectored(StreamKind::Ref);
+    test_stream_write_vectored(StreamKind::Owned);
+}
+
+fn test_stream_write_vectored(stream_kind: StreamKind) {
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
+
+    let mut pipe = TestNonBlockIo::default();
+    let mut received_plaintext = Vec::new();
+    let bufs = [IoSlice::new(&[b'a'; 30]), IoSlice::new(&[b'b'; 30])];
+
+    let written = match stream_kind {
+        StreamKind::Ref => {
+            let mut stream = Stream::new(
+                &mut buf.client_input,
+                &mut received_plaintext,
+                &mut buf.client_output,
+                &mut client,
+                &mut pipe,
+            );
+            stream.limit = 48;
+            stream.write_vectored(&bufs).unwrap()
+        }
+        StreamKind::Owned => {
+            let mut stream = StreamOwned::new(client, pipe, buf.client_output);
+            stream.limit = 48;
+            stream.write_vectored(&bufs).unwrap()
+        }
+    };
+
+    // both wrappers apply the same limit: the first slice fits, the second is truncated
+    assert_eq!(written, 48);
+}
+
+/// A transport that captures written TLS bytes, can simulate backpressure on
+/// writes, and replays a fixed set of reads.
+#[derive(Default)]
+struct CaptureIo {
+    /// Whether writes currently fail with `WouldBlock`.
+    blocked_writes: bool,
+    /// Raw TLS bytes to yield from `read()`, consumed from the back.
+    reads: Vec<Vec<u8>>,
+    /// Bytes `write()` accepted, in order.
+    written: Vec<u8>,
+}
+
+impl Read for CaptureIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.reads.pop() {
+            None => Err(io::ErrorKind::WouldBlock.into()),
+            Some(data) => {
+                let take = core::cmp::min(data.len(), buf.len());
+                buf[..take].clone_from_slice(&data[..take]);
+                if take < data.len() {
+                    self.reads.push(data[take..].to_vec());
+                }
+                Ok(take)
+            }
+        }
+    }
+}
+
+impl Write for CaptureIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.blocked_writes {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A write that is only refused because the transport blocked must not be
+/// conflated with a full output buffer: while there is room under the limit,
+/// the application's bytes are accepted and queued behind the unsent ciphertext.
+#[test]
+fn stream_write_accepts_while_transport_blocked_and_has_room() {
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
+
+    // the transport accepts nothing, then recovers
+    let mut pipe = CaptureIo {
+        blocked_writes: true,
+        ..CaptureIo::default()
+    };
+    let mut received_plaintext = Vec::new();
+    let mut client_stream = Stream::new(
+        &mut buf.client_input,
+        &mut received_plaintext,
+        &mut buf.client_output,
+        &mut client,
+        &mut pipe,
+    );
+    client_stream.limit = 1000;
+
+    // the first write encrypts into `output` and leaves it queued
+    assert_eq!(
+        client_stream
+            .write(b"aaaaaaaaaa")
+            .unwrap(),
+        10
+    );
+    assert!(!client_stream.output.is_empty());
+
+    // despite the blocked transport, a second write still fits under the limit
+    assert_eq!(
+        client_stream
+            .write(b"bbbbbbbbbb")
+            .unwrap(),
+        10
+    );
+
+    // once the transport recovers, the accepted bytes are flushed in order
+    client_stream.sock.blocked_writes = false;
+    client_stream.flush().unwrap();
+    assert!(client_stream.output.is_empty());
+
+    buf.server_input
+        .read(&mut client_stream.sock.written.as_slice())
+        .unwrap();
+    let iter = server.read_tls(&mut buf.server_input, &mut buf.server_output);
+    check_iter(iter, b"aaaaaaaaaabbbbbbbbbb");
+}
+
+/// Interleaving receives with writes must not drop unsent ciphertext or accept
+/// the same plaintext twice: once the application drains received plaintext,
+/// writes continue to work and each byte is delivered exactly once, in order.
+#[test]
+fn stream_write_after_receive_keeps_pending_ciphertext() {
+    let (mut client, mut server, mut buf) =
+        make_pair(KeyType::default(), &provider::DEFAULT_PROVIDER);
+    buf.handshake(&mut client, &mut server);
+
+    server
+        .write(b"hello".into(), &mut buf.server_output)
+        .unwrap();
+    let mut pipe = CaptureIo {
+        blocked_writes: true,
+        reads: vec![mem::take(&mut buf.server_output)],
+        ..CaptureIo::default()
+    };
+    let mut received_plaintext = Vec::new();
+    let mut client_stream = Stream::new(
+        &mut buf.client_input,
+        &mut received_plaintext,
+        &mut buf.client_output,
+        &mut client,
+        &mut pipe,
+    );
+    client_stream.limit = 1000;
+
+    // the first write reads the peer's plaintext and queues our ciphertext
+    assert_eq!(client_stream.write(b"world").unwrap(), 5);
+
+    // while received plaintext is undrained, further writes are refused
+    assert_eq!(
+        client_stream
+            .write(b"world")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // draining the plaintext lets writes proceed again; the queued ciphertext
+    // was never lost or duplicated
+    let mut got = [0u8; 5];
+    client_stream
+        .read_exact(&mut got)
+        .unwrap();
+    assert_eq!(&got, b"hello");
+    assert_eq!(client_stream.write(b"again").unwrap(), 5);
+
+    client_stream.sock.blocked_writes = false;
+    client_stream.flush().unwrap();
+    assert!(client_stream.output.is_empty());
+
+    buf.server_input
+        .read(&mut client_stream.sock.written.as_slice())
+        .unwrap();
+    let iter = server.read_tls(&mut buf.server_input, &mut buf.server_output);
+    check_iter(iter, b"worldagain");
+}
+
+#[test]
 fn stream_flush_would_block_with_pending_output() {
     let (mut client, mut server, mut buf) =
         make_pair(KeyType::default(), &provider::DEFAULT_PROVIDER);
